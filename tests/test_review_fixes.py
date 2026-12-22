@@ -18,7 +18,8 @@ os.environ["XDG_CONFIG_HOME"] = _tmp.name
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from mailbench import app as app_module
@@ -315,6 +316,78 @@ class MessageTests(WindowTestCase):
         self.assertEqual(status(), "1 of 2 messages")
         self.window._filter_entry.clear()
         self.assertEqual(status(), "2 messages")
+
+
+class DragTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.account_id = self.window._current_account_id
+        self.calls = []
+        self.answer = {}
+        session = mock.Mock(call=lambda method, params=None: self.calls.append((method, params)) or self.answer)
+        self.window.kerio_pool._sessions[self.account_id] = session
+        self.window._append_messages([{"item_id": i, "sender_email": "a@x.com", "subject": i} for i in "ABC"])
+        self.panel = self.window._folder_panel
+        self.panel.set_account(self.account_id, "me", "me@x.com")
+        for folder_id, name, is_base in (("f", "Deleted Items", True), ("inbox", "INBOX", True),
+                                         ("work", "Work", False)):
+            self.panel.add_folder(self.account_id, folder_id, name, is_base_folder=is_base)
+        self.panel.set_account_expanded(True)
+        self.panel.select_folder(self.account_id, "f")
+        self.window.show()
+        spin(0.1)
+        self.tree = self.panel._tree
+
+    def drag(self, target, rows=(0,), drop=True):
+        """Drag messages over a folder or item as Qt does. Returns if it was accepted."""
+        item = self.panel._folder_items.get(f"{self.account_id}:{target}") if isinstance(target, str) else target
+        position = self.tree.visualRect(self.panel._model.indexFromItem(item)).center()
+        model = self.window._message_model
+        self.mime = model.mimeData([model.index(row) for row in rows])
+        arguments = (Qt.DropAction.MoveAction, self.mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        qapp.sendEvent(self.tree.viewport(), QDragEnterEvent(position, *arguments))
+        move = QDragMoveEvent(position, *arguments)
+        qapp.sendEvent(self.tree.viewport(), move)
+        if drop and move.isAccepted():
+            qapp.sendEvent(self.tree.viewport(), QDropEvent(position, *arguments))
+        return move.isAccepted()
+
+    def moved(self):
+        return sorted((params["ids"][0], params["folder"]) for method, params in self.calls if method == "Mails.move")
+
+    def test_dropping_messages_moves_them(self):
+        self.assertTrue(self.drag("inbox", rows=(0, 2)))
+        wait(lambda: self.window._message_model.total_count() == 1)
+        self.assertEqual(self.moved(), [("A", "inbox"), ("C", "inbox")])
+        self.assertEqual(self.window._statusbar.currentMessage(), "1 messages")
+        self.assertFalse(self.tree._drop_index.isValid())
+
+    def test_only_other_folders_accept_messages(self):
+        for target in ("f", self.panel._account_item, self.panel._folders_group):
+            self.assertFalse(self.drag(target))
+        self.assertEqual(self.moved(), [])
+
+    def test_right_clicked_folder_accepts_messages(self):
+        inbox = self.panel._folder_items[f"{self.account_id}:inbox"]
+        self.tree.setCurrentIndex(self.panel._model.indexFromItem(inbox))  # As a right click does
+        self.assertFalse(self.drag("f"))
+        self.assertTrue(self.drag("inbox"))
+        wait(self.moved)
+        self.assertEqual(self.moved(), [("A", "inbox")])
+
+    def test_closed_group_opens_while_dragging(self):
+        self.panel.set_folders_expanded(False)
+        self.drag(self.panel._folders_group, drop=False)
+        wait(self.panel.is_folders_expanded)
+        self.assertTrue(self.drag("work"))
+        wait(self.moved)
+        self.assertEqual(self.moved(), [("A", "work")])
+
+    def test_failed_move_keeps_the_message(self):
+        self.answer = {"errors": [{"message": "Access denied"}]}
+        self.drag("inbox")
+        wait(lambda: "Access denied" in self.window._statusbar.currentMessage())
+        self.assertEqual(self.window._message_model.total_count(), 3)
 
 
 class ContactTests(WindowTestCase):

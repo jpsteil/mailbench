@@ -1,19 +1,109 @@
 """Folder panel using QTreeView with clean styling."""
 
 from typing import Optional
-from PySide6.QtCore import Qt, Signal, QMimeData
+from PySide6.QtCore import QPersistentModelIndex, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTreeView, QFrame, QAbstractItemView
 )
-from PySide6.QtGui import QStandardItemModel, QStandardItem, QIcon
+from PySide6.QtGui import QColor, QStandardItemModel, QStandardItem, QIcon
 from PySide6.QtWidgets import QStyle, QApplication
+
+
+# Dragged messages, as item IDs separated by commas
+MESSAGE_MIME_TYPE = "application/x-mailbench-message"
+
+
+class FolderTree(QTreeView):
+    """Tree view that accepts messages dropped on folders."""
+
+    messagesDropped = Signal(list, int, str)  # item_ids, account_id, folder_id
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._drop_index = QPersistentModelIndex()  # Folder under the dragged messages
+        self.open_folder: Optional[tuple] = None  # (account_id, folder_id) of the messages shown
+
+        # Open a closed group when staying over it
+        self._hover_index = QPersistentModelIndex()
+        self._expand_timer = QTimer(self)
+        self._expand_timer.setSingleShot(True)
+        self._expand_timer.setInterval(600)
+        self._expand_timer.timeout.connect(self._expand_hovered)
+
+    def _folder_at(self, event) -> tuple:
+        """Get (index, account_id, folder_id) of the folder messages can be dropped on."""
+        index = self.indexAt(event.position().toPoint())
+        data = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        # The open folder is where the messages are already. It isn't always the
+        # current index, as a right click changes that too.
+        if not data or data[0] != "folder" or (data[1], data[2]) == self.open_folder:
+            return None, None, None
+        return index, data[1], data[2]
+
+    def _set_drop_index(self, index):
+        self._drop_index = QPersistentModelIndex(index) if index else QPersistentModelIndex()
+        self.viewport().update()
+
+    def _expand_hovered(self):
+        if self._hover_index.isValid():
+            self.expand(self.model().index(self._hover_index.row(), 0, self._hover_index.parent()))
+
+    def _end_drag(self):
+        self._expand_timer.stop()
+        self._hover_index = QPersistentModelIndex()
+        self._set_drop_index(None)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MESSAGE_MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        super().dragMoveEvent(event)  # Scrolls near the edges
+        if not event.mimeData().hasFormat(MESSAGE_MIME_TYPE):
+            event.ignore()
+            return
+
+        hovered = self.indexAt(event.position().toPoint())
+        if self._hover_index != hovered:
+            self._hover_index = QPersistentModelIndex(hovered)
+            self._expand_timer.start()
+
+        index, _, _ = self._folder_at(event)
+        self._set_drop_index(index)
+        if index:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        super().dragLeaveEvent(event)
+        self._end_drag()
+
+    def dropEvent(self, event):
+        self.stopAutoScroll()
+        index, account_id, folder_id = self._folder_at(event)
+        self._end_drag()
+        item_ids = [i for i in event.mimeData().data(MESSAGE_MIME_TYPE).data().decode().split(",") if i]
+        if index and item_ids:
+            event.acceptProposedAction()
+            self.messagesDropped.emit(item_ids, account_id, folder_id)
+        else:
+            event.ignore()
+
+    def drawRow(self, painter, option, index):
+        if self._drop_index.isValid() and self._drop_index == index:
+            painter.fillRect(option.rect, QColor("#cfe2ff"))
+        super().drawRow(painter, option, index)
 
 
 class FolderPanel(QWidget):
     """Folder panel using standard QTreeView."""
 
     folderSelected = Signal(int, str, str)
-    messagesDropped = Signal(QMimeData, int, str)
+    messagesDropped = Signal(list, int, str)  # item_ids, account_id, folder_id
     contextMenuRequested = Signal(object, int, str, str)
 
     def __init__(self, parent=None):
@@ -30,15 +120,14 @@ class FolderPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self._model = QStandardItemModel()
-        self._tree = QTreeView()
+        self._tree = FolderTree()
+        self._tree.messagesDropped.connect(self.messagesDropped)
         self._tree.setModel(self._model)
         self._tree.setHeaderHidden(True)
         self._tree.setRootIsDecorated(True)
         self._tree.setIndentation(16)
         self._tree.setFrameShape(QFrame.Shape.NoFrame)
         self._tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._tree.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
-        self._tree.setAcceptDrops(True)
         self._tree.clicked.connect(self._on_clicked)
         self._tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tree.customContextMenuRequested.connect(self._on_context_menu)
@@ -162,6 +251,7 @@ class FolderPanel(QWidget):
             item = self._folder_items[key]
             index = self._model.indexFromItem(item)
             self._tree.setCurrentIndex(index)
+            self._tree.open_folder = (account_id, folder_id)
 
     def update_unread_count(self, account_id: int, folder_id: str, count: int):
         key = f"{account_id}:{folder_id}"
@@ -178,6 +268,7 @@ class FolderPanel(QWidget):
         if item:
             data = item.data(Qt.ItemDataRole.UserRole)
             if data and data[0] == "folder":
+                self._tree.open_folder = (data[1], data[2])
                 self.folderSelected.emit(data[1], data[2], data[3])
 
     def _on_context_menu(self, position):

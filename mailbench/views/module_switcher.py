@@ -50,7 +50,7 @@ class ModuleSwitcher(QWidget):
         modules = [
             ('mail', 'Mail', True),
             ('contacts', 'Contacts', True),
-            ('calendar', 'Calendar', False),
+            ('calendar', 'Calendar', True),
             ('tasks', 'Tasks', False),
             ('notes', 'Notes', False),
         ]

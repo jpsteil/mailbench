@@ -6,12 +6,14 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urljoin
 import re
 import requests
 
 from mailbench.addresses import format_address, parse_email_address
+from mailbench.calendar_data import format_datetime
 
 
 def clean_error_message(msg: str) -> str:
@@ -303,6 +305,7 @@ class SyncManager:
         self._shutdown = False
         self._change_listeners: Dict[int, bool] = {}  # account_id -> listening
         self._sync_keys: Dict[int, Dict] = {}  # account_id -> syncKey
+        self._time_range_forms: Dict[int, tuple] = {}  # account_id -> what its server accepts
 
     def _ui_callback(self, callback: Callable, *args, **kwargs):
         """Execute callback on UI thread if root is available."""
@@ -798,10 +801,10 @@ class SyncManager:
                     return
 
                 # Move message to target folder
-                session.call("Mails.move", {
+                self._check_errors(session.call("Mails.move", {
                     "ids": [item_id],
                     "folder": target_folder_id
-                })
+                }))
 
                 self._ui_callback(callback, True, None)
 
@@ -1412,6 +1415,194 @@ class SyncManager:
                 self._ui_callback(callback, False, str(e), None)
 
         self.executor.submit(do_find)
+
+    # ==================== Calendar API ====================
+
+    def _run_call(self, account_id: int, callback: Optional[Callable], work: Callable,
+                  has_result: bool = False):
+        """Run work(session) in the background.
+
+        The callback gets (success, error), plus the result if has_result is set.
+        """
+        def do_work():
+            result = None
+            try:
+                session = self.pool.get_session(account_id)
+                if not session:
+                    raise RuntimeError("Account not connected")
+                result = work(session)
+                outcome = (True, None)
+            except KerioError as e:
+                outcome = (False, e.message)
+            except Exception as e:
+                outcome = (False, str(e))
+            self._ui_callback(callback, *outcome, *([result] if has_result else []))
+
+        self.executor.submit(do_work)
+
+    @staticmethod
+    def _check_errors(result: dict) -> dict:
+        """Raise the errors a call reports for single items."""
+        messages = []
+        for error in result.get("errors") or []:
+            detail = error.get("errorMessage") or error
+            message = str(detail.get("message") or error)
+            for i, value in enumerate(detail.get("positionalParameters") or [], 1):
+                message = message.replace(f"%{i}", str(value))
+            messages.append(clean_error_message(message))
+        if messages:
+            raise KerioError("; ".join(messages))
+        return result
+
+    def fetch_calendars(self, account_id: int, callback: Callable):
+        """Fetch the user's calendars, and the shared and public ones they subscribed to."""
+        def work(session):
+            folders = list(session.call("Folders.get").get("list", []))
+            # Not every server has shared folders, so those may fail
+            try:
+                for mailbox in session.call("Folders.getSubscribed").get("list", []):
+                    subscribed = set(mailbox.get("subscribedFolderIds") or [])
+                    folders += [f for f in mailbox.get("folders") or [] if f.get("id") in subscribed]
+            except Exception as e:
+                print(f"Shared calendars not loaded: {e}")
+
+            calendars = {}
+            for folder in folders:
+                if folder.get("type") != "FCalendar" or folder.get("access") == "FAccessListingOnly":
+                    continue
+                own = folder.get("placeType", "FPlaceMailbox") == "FPlaceMailbox"
+                name = folder.get("name", "")
+                if not own and folder.get("ownerName"):
+                    name = f"{folder['ownerName']} – {name}"
+                calendars.setdefault(folder.get("id", ""), {
+                    "folder_id": folder.get("id", ""),
+                    "name": name,
+                    "color": folder.get("color", ""),
+                    "is_default": own and folder.get("subType") == "FSubDefault",
+                    "read_only": folder.get("access") == "FAccessReadOnly",
+                })
+            return sorted(calendars.values(), key=lambda c: not c["is_default"])
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def fetch_resources(self, account_id: int, callback: Callable):
+        """Fetch the rooms and equipment the user can book, rooms first."""
+        def work(session):
+            result = session.call("Contacts.getResources", {"query": {"start": 0, "limit": 1000}})
+            resources = [{"name": r.get("name") or r.get("address", ""), "address": r.get("address", ""),
+                          "description": r.get("description", ""), "is_room": r.get("type") == "ResourceRoom"}
+                         for r in result.get("list", [])]
+            return sorted(resources, key=lambda r: (not r["is_room"], r["name"].lower()))
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def fetch_busy_times(self, account_id: int, address: str, start: datetime, end: datetime,
+                         callback: Callable):
+        """Fetch when a user or resource is busy in a time range (local times)."""
+        def work(session):
+            result = session.call("FreeBusy.get", {
+                "userAddresses": [address],
+                "start": format_datetime(start),
+                "end": format_datetime(end),
+            })
+            # One list of intervals per address
+            return [interval for intervals in result.get("list", []) for interval in intervals]
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    # Ways to write the time range of Occurrences.get: (start comparator, end comparator,
+    # in UTC). The documentation only says that both fields are mandatory, and servers
+    # reject what they don't expect, so they are tried in this order.
+    TIME_RANGE_FORMS = [
+        (start, end, utc)
+        for utc in (False, True)
+        for start, end in (("GreaterEq", "LessThan"), ("GreaterEq", "LessEq"),
+                           ("GreaterThan", "LessThan"), ("LessThan", "GreaterThan"))
+    ]
+
+    def fetch_occurrences(self, account_id: int, folder_ids: List[str], start: datetime, end: datetime,
+                          callback: Callable):
+        """Fetch the occurrences of all events in a time range (local times)."""
+        def fetch(session, form):
+            start_comparator, end_comparator, utc = form
+            # The overlap form compares each field with the other end of the range
+            overlap = start_comparator == "LessThan"
+            start_value, end_value = (end, start) if overlap else (start, end)
+            occurrences = []
+            while True:
+                result = session.call("Occurrences.get", {
+                    "folderIds": folder_ids,
+                    "query": {
+                        "conditions": [
+                            {"fieldName": "start", "comparator": start_comparator,
+                             "value": format_datetime(start_value, utc)},
+                            {"fieldName": "end", "comparator": end_comparator,
+                             "value": format_datetime(end_value, utc)},
+                        ],
+                        "combining": "And",
+                        "start": len(occurrences),
+                        "limit": 500,
+                        "orderBy": [{"columnName": "start", "direction": "Asc", "caseSensitive": False}],
+                    }
+                })
+                page = result.get("list", [])
+                occurrences += page
+                if not page or len(occurrences) >= result.get("totalItems", 0):
+                    return occurrences
+
+        def work(session):
+            known = self._time_range_forms.get(account_id)
+            forms = [known] if known else self.TIME_RANGE_FORMS
+            for form in forms:
+                try:
+                    occurrences = fetch(session, form)
+                except KerioError as e:
+                    if "start and end time" not in e.message or form == forms[-1]:
+                        raise
+                    continue
+                if not known:
+                    self._time_range_forms[account_id] = form
+                    print(f"Calendar time range accepted as {form}")
+                return occurrences
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def fetch_occurrence(self, account_id: int, occurrence_id: str, callback: Callable):
+        """Fetch one occurrence with all its details."""
+        def work(session):
+            result = self._check_errors(session.call("Occurrences.getById", {"ids": [occurrence_id]}))
+            if not result.get("result"):
+                raise KerioError("The event no longer exists")
+            return result["result"][0]
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def create_event(self, account_id: int, event: dict, callback: Callable):
+        """Create an event."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Events.create", {"events": [event]})))
+
+    def update_event(self, account_id: int, event: dict, callback: Callable):
+        """Update the given fields of an event that doesn't repeat."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Events.set", {"events": [event]})))
+
+    def update_occurrence(self, account_id: int, occurrence: dict, callback: Callable):
+        """Update the given fields of a repeating event, as set by its 'modification'."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Occurrences.set", {"occurrences": [occurrence]})))
+
+    def delete_occurrence(self, account_id: int, occurrence_id: str, modification: str,
+                          callback: Callable):
+        """Delete an occurrence, or more of its series, as set by modification."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Occurrences.remove", {
+                "occurrences": [{"id": occurrence_id, "modification": modification}]})))
+
+    def respond_to_event(self, account_id: int, event_id: str, status: str, callback: Callable):
+        """Answer an invitation. The server tells the organizer."""
+        self._run_call(account_id, callback, lambda session: session.call(
+            "Occurrences.setPartStatus", {"id": event_id, "response": {"status": status, "message": ""}}))
 
     # ==================== Contacts API ====================
 

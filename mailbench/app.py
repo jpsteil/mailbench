@@ -39,11 +39,13 @@ from PySide6.QtGui import (
 from mailbench.database import Database
 from mailbench.kerio_client import KerioConnectionPool, SyncManager, KerioConfig
 from mailbench.blocklist import BlocklistManager
+from mailbench.calendar_manager import CalendarManager
 from mailbench.contacts_manager import ContactsManager
 from mailbench.addresses import format_address
 from mailbench.html_safety import block_remote_images, sanitize_html
 from mailbench.version import __version__
-from mailbench.views.folder_panel import FolderPanel
+from mailbench.views.calendar_view import CalendarView
+from mailbench.views.folder_panel import MESSAGE_MIME_TYPE, FolderPanel
 from mailbench.views.module_switcher import ModuleSwitcher
 from mailbench.views.contacts_panel import ContactsPanel
 from mailbench.views.contact_detail import ContactDetailView
@@ -388,7 +390,7 @@ class MessageListModel(QAbstractListModel):
 
     def mimeTypes(self) -> list[str]:
         """Return supported MIME types for drag."""
-        return ["application/x-mailbench-message"]
+        return [MESSAGE_MIME_TYPE]
 
     def mimeData(self, indexes: list[QModelIndex]):
         """Create MIME data for drag operation."""
@@ -400,7 +402,7 @@ class MessageListModel(QAbstractListModel):
                 msg = self._filtered_messages[index.row()]
                 item_ids.append(msg.item_id)
         if item_ids:
-            mime_data.setData("application/x-mailbench-message", ",".join(item_ids).encode())
+            mime_data.setData(MESSAGE_MIME_TYPE, ",".join(item_ids).encode())
         return mime_data
 
     def supportedDragActions(self) -> Qt.DropAction:
@@ -915,7 +917,7 @@ class BlockDropZone(QLabel):
 
     def dragEnterEvent(self, event):
         """Handle drag enter - accept if it's a message."""
-        if event.mimeData().hasFormat("application/x-mailbench-message"):
+        if event.mimeData().hasFormat(MESSAGE_MIME_TYPE):
             event.acceptProposedAction()
             self._update_style(True)
         else:
@@ -930,12 +932,12 @@ class BlockDropZone(QLabel):
         self._update_style(False)
 
         data = event.mimeData()
-        if not data.hasFormat("application/x-mailbench-message"):
+        if not data.hasFormat(MESSAGE_MIME_TYPE):
             return
 
         # Get the sender email from the dropped data
         # The MIME data contains message IDs, we need to look up the sender
-        raw_data = data.data("application/x-mailbench-message").data().decode()
+        raw_data = data.data(MESSAGE_MIME_TYPE).data().decode()
         item_ids = [id.strip() for id in raw_data.split(",") if id.strip()]
 
         if item_ids:
@@ -1273,6 +1275,7 @@ class MailbenchWindow(QMainWindow):
         self.sync_manager = SyncManager(self.kerio_pool, self.db, self)
         self.blocklist_manager = BlocklistManager(self.db, self.sync_manager)
         self.contacts_manager = ContactsManager(self.db, self.sync_manager)
+        self.calendar_manager = CalendarManager(self.db, self.sync_manager)
         self._junk_folder_id: Optional[str] = None
 
         # Module state
@@ -1366,6 +1369,7 @@ class MailbenchWindow(QMainWindow):
         # Delete key
         delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self)
         delete_shortcut.activated.connect(self._delete_messages)
+        self._mail_shortcuts = [delete_shortcut]
 
         # Ctrl+N for new message
         new_shortcut = QShortcut(QKeySequence("Ctrl+N"), self)
@@ -1378,14 +1382,17 @@ class MailbenchWindow(QMainWindow):
         # Ctrl+R for reply
         reply_shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
         reply_shortcut.activated.connect(self._reply)
+        self._mail_shortcuts.append(reply_shortcut)
 
         # Ctrl+Shift+R for reply all
         reply_all_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
         reply_all_shortcut.activated.connect(self._reply_all)
+        self._mail_shortcuts.append(reply_all_shortcut)
 
         # Ctrl+F for forward
         forward_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
         forward_shortcut.activated.connect(self._forward)
+        self._mail_shortcuts.append(forward_shortcut)
 
         # Escape to clear filter
         escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -1464,6 +1471,7 @@ class MailbenchWindow(QMainWindow):
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         toolbar.setIconSize(QSize(20, 20))
+        self._toolbar = toolbar
         self.addToolBar(toolbar)
 
         # Create actions with icons (theme icons with Qt standard fallbacks)
@@ -1560,7 +1568,12 @@ class MailbenchWindow(QMainWindow):
         self._contacts_view_widget = self._create_contacts_view()
         self._content_stack.addWidget(self._contacts_view_widget)
 
-        # Index 2: Placeholder for Calendar/Tasks/Notes
+        # Index 2: Calendar view
+        self._calendar_view = CalendarView(self.calendar_manager)
+        self._calendar_view.statusMessage.connect(self._on_calendar_status)
+        self._content_stack.addWidget(self._calendar_view)
+
+        # Index 3: Placeholder for Tasks/Notes
         placeholder = QLabel("Coming Soon")
         placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         placeholder.setStyleSheet("font-size: 18pt; color: gray;")
@@ -1587,7 +1600,7 @@ class MailbenchWindow(QMainWindow):
 
         self._folder_panel = FolderPanel()
         self._folder_panel.folderSelected.connect(self._on_folder_selected)
-        self._folder_panel.messagesDropped.connect(self._on_messages_dropped_panel)
+        self._folder_panel.messagesDropped.connect(self._on_messages_dropped)
         self._folder_panel.contextMenuRequested.connect(self._on_folder_context_menu)
         folder_layout.addWidget(self._folder_panel)
 
@@ -1870,9 +1883,34 @@ class MailbenchWindow(QMainWindow):
         elif module == 'contacts':
             self._content_stack.setCurrentIndex(1)
             self._ensure_contacts_loaded()
-        else:
-            # Calendar, Tasks, Notes - show placeholder
+        elif module == 'calendar':
             self._content_stack.setCurrentIndex(2)
+            self._ensure_calendar_loaded()
+        else:
+            # Tasks, Notes - show placeholder
+            self._content_stack.setCurrentIndex(3)
+
+        # The mail actions would change messages that aren't visible
+        self._toolbar.setVisible(module != 'calendar')
+        for shortcut in self._mail_shortcuts:
+            shortcut.setEnabled(module != 'calendar')
+
+    def _ensure_calendar_loaded(self):
+        """Load the current account's calendars when they aren't shown yet."""
+        account_id = self._current_account_id or next(iter(self.connected_accounts), None)
+        if account_id not in self.connected_accounts:
+            self._statusbar.showMessage("The calendar loads once the account is connected")
+            return
+        self._calendar_view.set_address_book(self._address_book)
+        if self.calendar_manager.account_id != account_id or not self.calendar_manager.calendars:
+            self._calendar_view.load_account(account_id)
+        else:
+            self._calendar_view.refresh()
+
+    def _on_calendar_status(self, text: str):
+        """Show a message from the calendar while it's open."""
+        if self._current_module == 'calendar':
+            self._statusbar.showMessage(text)
 
     def _ensure_contacts_loaded(self):
         """Ensure contacts are loaded for the current account."""
@@ -2251,6 +2289,8 @@ class MailbenchWindow(QMainWindow):
 
             self._folder_panel.set_account(account_id, email.split('@')[0], email, connected=True)
             self._statusbar.showMessage(f"Connected to {email}")
+            if self._current_module == 'calendar':
+                self._ensure_calendar_loaded()
             self._load_folders(account_id)
             self._load_address_book(account_id)
             self._load_signature(account_id)
@@ -2269,6 +2309,10 @@ class MailbenchWindow(QMainWindow):
         """Handle mailbox changes from server push."""
         if not changes:
             return
+
+        if account_id == self.calendar_manager.account_id and self._current_module == 'calendar':
+            if any(change.get("itemType") == "itCalendar" for change in changes):
+                self._calendar_view.schedule_refresh()
 
         # Check if any changes are for the current folder
         needs_refresh = False
@@ -3471,19 +3515,9 @@ class MailbenchWindow(QMainWindow):
         else:
             self._statusbar.showMessage(f"Move failed: {error}")
 
-    def _on_messages_dropped_panel(self, mime_data: QMimeData, account_id: int, folder_id: str):
-        """Handle messages dropped on a folder panel item."""
-        if not mime_data.hasFormat("application/x-mailbench-messages"):
-            return
-
-        import json
-        data = bytes(mime_data.data("application/x-mailbench-messages")).decode('utf-8')
-        item_ids = json.loads(data)
-        self._on_messages_dropped(item_ids, account_id, folder_id)
-
     def _on_messages_dropped(self, item_ids: list, account_id: int, folder_id: str):
         """Handle messages dropped on a folder (drag and drop)."""
-        if not item_ids:
+        if not item_ids or account_id != self._current_account_id or folder_id == self._current_folder_id:
             return
 
         # Show status
@@ -3554,6 +3588,9 @@ class MailbenchWindow(QMainWindow):
 
     def _new_message(self):
         """Create new message."""
+        if self._current_module != 'mail':
+            self._module_switcher.set_module('mail')
+            self._on_module_selected('mail')
         self._show_compose()
 
     def _is_message_ready(self) -> bool:
