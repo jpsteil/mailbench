@@ -2,6 +2,7 @@
 
 import sys
 import os
+import html
 import re
 import tempfile
 import subprocess
@@ -39,6 +40,8 @@ from mailbench.database import Database
 from mailbench.kerio_client import KerioConnectionPool, SyncManager, KerioConfig
 from mailbench.blocklist import BlocklistManager
 from mailbench.contacts_manager import ContactsManager
+from mailbench.addresses import format_address
+from mailbench.html_safety import block_remote_images, sanitize_html
 from mailbench.version import __version__
 from mailbench.views.folder_panel import FolderPanel
 from mailbench.views.module_switcher import ModuleSwitcher
@@ -66,100 +69,6 @@ def get_icon(theme_names: list, standard_pixmap: QStyle.StandardPixmap = None) -
         return QApplication.style().standardIcon(standard_pixmap)
 
     return QIcon()
-
-
-def block_remote_images(html: str) -> str:
-    """Block remote images to prevent tracking pixels and IP leakage.
-
-    Security: Remote images are commonly used for email tracking:
-    - Tracking pixels (1x1 images) confirm when/if an email was opened
-    - Remote images reveal your IP address to the sender
-    - Some tracking pixels include unique IDs per recipient
-
-    This function replaces remote image URLs with about:blank.
-    Keeps data: URLs for inline images (these are already in the email).
-    """
-    if not html:
-        return html
-
-    # Block remote image sources (http, https, protocol-relative)
-    # Keep data: URLs as they're inline images, not remote
-    html = re.sub(
-        r'(<img[^>]*\s+src\s*=\s*["\']?)\s*(https?://[^"\'>\s]*|//[^"\'>\s]*)',
-        r'\1about:blank',
-        html, flags=re.IGNORECASE
-    )
-
-    # Also block remote sources in srcset
-    html = re.sub(
-        r'(<img[^>]*\s+srcset\s*=\s*["\'])[^"\']*(["\'])',
-        r'\1\2',
-        html, flags=re.IGNORECASE
-    )
-
-    # Block remote background images in inline styles
-    html = re.sub(
-        r'(style\s*=\s*["\'][^"\']*background[^:]*:\s*url\s*\(\s*["\']?)\s*(https?://[^"\')\s]*|//[^"\')\s]*)',
-        r'\1about:blank',
-        html, flags=re.IGNORECASE
-    )
-
-    return html
-
-
-def sanitize_html(html: str) -> str:
-    """Sanitize HTML email content to prevent XSS attacks.
-
-    Removes:
-    - script, iframe, object, embed, link, meta, base, form tags
-    - Event handlers (onclick, onerror, onload, etc.)
-    - javascript: and data: URLs
-    - style tags (can contain CSS expressions)
-    """
-    if not html:
-        return html
-
-    # Remove dangerous tags completely (including contents for script/style)
-    # Tags whose content should be removed entirely
-    for tag in ['script', 'style']:
-        html = re.sub(
-            rf'<{tag}[^>]*>.*?</{tag}>',
-            '', html, flags=re.IGNORECASE | re.DOTALL
-        )
-
-    # Tags to remove (but keep content for some)
-    dangerous_tags = ['iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea']
-    for tag in dangerous_tags:
-        # Remove opening tags
-        html = re.sub(rf'<{tag}[^>]*>', '', html, flags=re.IGNORECASE)
-        # Remove closing tags
-        html = re.sub(rf'</{tag}>', '', html, flags=re.IGNORECASE)
-
-    # Remove event handlers (on* attributes)
-    html = re.sub(
-        r'\s+on\w+\s*=\s*["\'][^"\']*["\']',
-        '', html, flags=re.IGNORECASE
-    )
-    html = re.sub(
-        r'\s+on\w+\s*=\s*[^\s>]+',
-        '', html, flags=re.IGNORECASE
-    )
-
-    # Remove javascript: URLs
-    html = re.sub(
-        r'(href|src|action)\s*=\s*["\']?\s*javascript:[^"\'>\s]*["\']?',
-        r'\1=""', html, flags=re.IGNORECASE
-    )
-
-    # Remove dangerous data: URLs (can embed scripts) but allow images
-    # Block: data:text/html, data:application/javascript, etc.
-    # Allow: data:image/png, data:image/jpeg, data:image/gif, data:image/webp, data:image/svg+xml
-    html = re.sub(
-        r'(href|src)\s*=\s*["\']?\s*data:(?!image/)[^"\'>\s]*["\']?',
-        r'\1=""', html, flags=re.IGNORECASE
-    )
-
-    return html
 
 
 def detect_homograph(domain: str) -> tuple[bool, str]:
@@ -511,38 +420,38 @@ class MessageListModel(QAbstractListModel):
         self._filter_text = text.lower().strip()
         self._apply_filter()
 
+    def _matches_filter(self, msg: MessageData) -> bool:
+        """Check if a message matches the current filter."""
+        return (not self._filter_text or
+                self._filter_text in msg.sender_display.lower() or
+                self._filter_text in msg.subject.lower() or
+                self._filter_text in msg.sender_email.lower() or
+                self._filter_text in msg.recipient_display.lower() or
+                self._filter_text in msg.to_email.lower())
+
     def _apply_filter(self):
         """Apply current filter to messages."""
         self.beginResetModel()
-        if not self._filter_text:
-            self._filtered_messages = list(self._messages)
-        else:
-            self._filtered_messages = [
-                msg for msg in self._messages
-                if (self._filter_text in msg.sender_display.lower() or
-                    self._filter_text in msg.subject.lower() or
-                    self._filter_text in msg.sender_email.lower() or
-                    self._filter_text in msg.recipient_display.lower() or
-                    self._filter_text in msg.to_email.lower())
-            ]
+        self._filtered_messages = [msg for msg in self._messages if self._matches_filter(msg)]
         self.endResetModel()
 
     def add_messages(self, messages: list[dict]):
-        """Add multiple messages."""
-        if not messages:
-            return
-
+        """Append messages, keeping selection and scroll position."""
         new_messages = []
         for msg_data in messages:
             item_id = msg_data.get('item_id')
             if item_id and item_id not in self._message_map:
-                new_messages.append(MessageData(msg_data))
-
-        if new_messages:
-            for msg in new_messages:
-                self._message_map[msg.item_id] = len(self._messages)
+                msg = MessageData(msg_data)
+                self._message_map[item_id] = len(self._messages)
                 self._messages.append(msg)
-            self._apply_filter()
+                new_messages.append(msg)
+
+        visible = [msg for msg in new_messages if self._matches_filter(msg)]
+        if visible:
+            first = len(self._filtered_messages)
+            self.beginInsertRows(QModelIndex(), first, first + len(visible) - 1)
+            self._filtered_messages.extend(visible)
+            self.endInsertRows()
 
     def get_message(self, item_id: str) -> Optional[MessageData]:
         """Get message by item_id."""
@@ -550,6 +459,14 @@ class MessageListModel(QAbstractListModel):
         if idx is not None and idx < len(self._messages):
             return self._messages[idx]
         return None
+
+    def total_count(self) -> int:
+        """Number of messages, including ones hidden by the filter."""
+        return len(self._messages)
+
+    def is_filtered(self) -> bool:
+        """Check if a filter is active."""
+        return bool(self._filter_text)
 
     def get_message_at(self, index: int) -> Optional[MessageData]:
         """Get message at filtered index."""
@@ -605,54 +522,93 @@ class MessageListModel(QAbstractListModel):
                 self._message_map[msg.item_id] = i
             self._apply_filter()
 
-    def sync_incrementally(self, messages_data: list[dict]) -> tuple[int, int]:
-        """Sync messages incrementally - add new, remove deleted, update existing.
+    def sync_incrementally(self, messages_data: list[dict], complete: bool = True) -> tuple[int, list[str]]:
+        """Sync with the server's list (newest first): add, remove and update messages.
 
-        Returns (added_count, removed_count).
+        If complete is False, messages_data holds only the newest messages, and
+        older messages in the model are left alone.
+
+        Returns (added_count, removed_item_ids).
         """
-        new_ids = {m.get('item_id') for m in messages_data if m.get('item_id')}
-        old_ids = set(self._message_map.keys())
-
-        added_ids = new_ids - old_ids
-        removed_ids = old_ids - new_ids
-
-        # Remove deleted messages
-        for item_id in removed_ids:
-            idx = self._message_map.get(item_id)
-            if idx is not None:
-                del self._messages[idx]
-                del self._message_map[item_id]
-
-        # Rebuild map after removals
-        if removed_ids:
-            self._message_map.clear()
-            for i, msg in enumerate(self._messages):
-                self._message_map[msg.item_id] = i
-
-        # Add new messages at the beginning (newest first)
-        new_messages = []
-        for msg_data in messages_data:
-            item_id = msg_data.get('item_id')
-            if item_id in added_ids:
-                new_messages.append(MessageData(msg_data))
-
-        if new_messages:
-            # Insert at beginning
-            for msg in reversed(new_messages):
-                self._messages.insert(0, msg)
-            # Rebuild map
-            self._message_map.clear()
-            for i, msg in enumerate(self._messages):
-                self._message_map[msg.item_id] = i
-
         # Update existing messages (read/flagged status)
         self.update_messages(messages_data)
 
-        # Reapply filter if there were changes
-        if added_ids or removed_ids:
-            self._apply_filter()
+        synced = []
+        synced_ids = set()
+        added = 0
+        for msg_data in messages_data:
+            item_id = msg_data.get('item_id')
+            if not item_id or item_id in synced_ids:
+                continue
+            synced_ids.add(item_id)
+            msg = self.get_message(item_id)
+            if msg is None:
+                msg = MessageData(msg_data)
+                added += 1
+            synced.append(msg)
 
-        return len(added_ids), len(removed_ids)
+        if complete:
+            older = []
+        else:
+            # Everything up to the last message we both know is covered by the sync
+            covered = max((self._message_map[i] for i in synced_ids if i in self._message_map), default=-1) + 1
+            # Messages sharing the oldest date may have been cut off, so keep them
+            oldest_date = synced[-1].date_received if synced else None
+            older = [msg for i, msg in enumerate(self._messages)
+                     if msg.item_id not in synced_ids and
+                     (i >= covered or msg.date_received == oldest_date)]
+
+        messages = synced + older
+        kept_ids = {msg.item_id for msg in messages}
+        removed_ids = [msg.item_id for msg in self._messages if msg.item_id not in kept_ids]
+        self._replace_messages(messages)
+
+        return added, removed_ids
+
+    def _replace_messages(self, messages: list[MessageData]):
+        """Change to a new message list with row inserts/removes, so the view keeps its state."""
+        self._messages = messages
+        self._message_map = {msg.item_id: i for i, msg in enumerate(messages)}
+
+        target = [msg for msg in messages if self._matches_filter(msg)]
+        target_ids = {msg.item_id for msg in target}
+        rows = self._filtered_messages
+
+        # Remove runs of rows that are gone, from the bottom up
+        last = len(rows) - 1
+        while last >= 0:
+            if rows[last].item_id in target_ids:
+                last -= 1
+                continue
+            first = last
+            while first > 0 and rows[first - 1].item_id not in target_ids:
+                first -= 1
+            self.beginRemoveRows(QModelIndex(), first, last)
+            del rows[first:last + 1]
+            self.endRemoveRows()
+            last = first - 1
+
+        row_ids = {msg.item_id for msg in rows}
+        if [msg.item_id for msg in rows] != [msg.item_id for msg in target if msg.item_id in row_ids]:
+            # Order changed - can't express as inserts
+            self.beginResetModel()
+            self._filtered_messages = target
+            self.endResetModel()
+            return
+
+        # Insert runs of new rows, from the top down
+        first = 0
+        while first < len(target):
+            if target[first].item_id in row_ids:
+                first += 1
+                continue
+            end = first
+            while end < len(target) and target[end].item_id not in row_ids:
+                end += 1
+            self.beginInsertRows(QModelIndex(), first, end - 1)
+            rows[first:first] = target[first:end]
+            self.endInsertRows()
+            first = end
 
 
 class MessageDelegate(QStyledItemDelegate):
@@ -1016,10 +972,18 @@ class MessageWindow(QMainWindow):
             self.restoreGeometry(geometry)
 
     def closeEvent(self, event):
-        """Save geometry on close."""
+        """Save geometry on close, unless the user wants to keep writing."""
+        if not self.confirm_close():
+            event.ignore()
+            return
+
         settings = QSettings("Mailbench", "Mailbench")
         settings.setValue("message_window_geometry", self.saveGeometry())
         event.accept()
+
+    def confirm_close(self) -> bool:
+        """Ask before losing an unsent message. Returns True if closing is fine."""
+        return not self._compose_widget or self._compose_widget.confirm_discard()
 
     def _create_ui(self):
         # Toolbar matching main window style
@@ -1178,6 +1142,8 @@ class MessageWindow(QMainWindow):
 
         # Remove old compose widget if exists
         if self._compose_widget:
+            if not self._compose_widget.confirm_discard():
+                return
             self._stack.removeWidget(self._compose_widget)
             self._compose_widget.deleteLater()
             self._compose_widget = None
@@ -1321,6 +1287,9 @@ class MailbenchWindow(QMainWindow):
         self._current_folder_id: Optional[str] = None
         self._current_message_id: Optional[str] = None
         self._messages_by_id: dict[str, dict] = {}
+        self._messages_loading = False  # Folder is still being loaded page by page
+        self._full_sync_due = False  # Next refresh should check the whole folder
+        self._blocked_move_ids: set[str] = set()  # Already sent to Junk from this folder
         self._current_message_full_data: Optional[dict] = None
         self._message_windows: list[MessageWindow] = []
 
@@ -1369,6 +1338,13 @@ class MailbenchWindow(QMainWindow):
         self._refresh_timer.timeout.connect(self._auto_check_mail)
         self._refresh_timer.start(10000)  # 10 seconds
         self._refresh_count = 0  # Counter for periodic folder sync
+
+        # Refreshes only check the newest messages; this follows up on server
+        # changes with a full check, at most every 30 seconds
+        self._full_sync_timer = QTimer(self)
+        self._full_sync_timer.setSingleShot(True)
+        self._full_sync_timer.setInterval(30000)
+        self._full_sync_timer.timeout.connect(self._full_check_mail)
 
     @Slot(object)
     def _execute_callback(self, callback):
@@ -1797,6 +1773,7 @@ class MailbenchWindow(QMainWindow):
         self._current_sender_email: Optional[str] = None
         self._current_body_html: Optional[str] = None
         self._images_blocked: bool = False
+        self._remote_images_allowed: bool = False  # Trusted sender or user loaded images
 
         # Timer for delayed mark-as-read (3 second delay)
         self._read_timer = QTimer(self)
@@ -1946,21 +1923,8 @@ class MailbenchWindow(QMainWindow):
                 self._statusbar.showMessage(f"Failed to load contacts: {error}")
                 return
 
-            # Transform to display format
-            display_contacts = []
-            for c in contacts:
-                display_contacts.append({
-                    "item_id": c.get("item_id", ""),
-                    "common_name": c.get("common_name", ""),
-                    "first_name": c.get("first_name", ""),
-                    "last_name": c.get("last_name", ""),
-                    "email_addresses": c.get("email_addresses", []),
-                    "phone_numbers": c.get("phone_numbers", []),
-                    "company": c.get("company", ""),
-                    "job_title": c.get("job_title", ""),
-                    "department": c.get("department", ""),
-                    "is_gal": c.get("is_gal", False),
-                })
+            # Keep every field, as the detail view edits what it gets from here
+            display_contacts = [{**c, "is_gal": c.get("is_gal", False)} for c in contacts]
             self._contacts_panel.set_contacts(display_contacts)
 
         if folder_id == "__all__":
@@ -2059,8 +2023,7 @@ class MailbenchWindow(QMainWindow):
         self._on_module_selected('mail')
 
         # Open compose window with recipient
-        recipient = f'"{name}" <{email}>' if name else email
-        self._show_compose(initial_to=recipient)
+        self._show_compose(initial_to=format_address(name, email))
 
     def _create_statusbar(self):
         """Create the status bar."""
@@ -2320,53 +2283,10 @@ class MailbenchWindow(QMainWindow):
                     break
 
         if needs_refresh and self._current_account_id == account_id:
-            # Use incremental sync instead of full reload
-            self._statusbar.showMessage("Syncing...")
-            current_selection = self._current_message_id
-
-            def on_synced(success, error=None, messages_data=None):
-                if not success or not messages_data:
-                    return
-
-                # Suppress auto-read during background sync
-                self._suppress_auto_read = True
-                try:
-                    # Filter blocked senders
-                    filtered_messages, _ = self._filter_blocked_messages(
-                        messages_data, account_id
-                    )
-
-                    # Update cache
-                    new_ids = {m.get('item_id') for m in filtered_messages if m.get('item_id')}
-                    old_ids = set(self._messages_by_id.keys())
-                    for item_id in old_ids - new_ids:
-                        if item_id in self._messages_by_id:
-                            del self._messages_by_id[item_id]
-                    for msg in filtered_messages:
-                        item_id = msg.get('item_id')
-                        if item_id:
-                            self._messages_by_id[item_id] = msg
-
-                    # Incremental sync
-                    added, removed = self._message_model.sync_incrementally(filtered_messages)
-
-                    # Restore selection
-                    if (added or removed) and current_selection and current_selection in self._messages_by_id:
-                        for row in range(self._message_model.rowCount()):
-                            idx = self._message_model.index(row, 0)
-                            msg = self._message_model.data(idx, Qt.ItemDataRole.DisplayRole)
-                            if msg and msg.item_id == current_selection:
-                                self._message_list.setCurrentIndex(idx)
-                                break
-
-                    if added > 0:
-                        self._statusbar.showMessage(f"{added} new message(s)")
-                    else:
-                        self._statusbar.showMessage(f"{len(filtered_messages)} messages")
-                finally:
-                    self._suppress_auto_read = False
-
-            self.sync_manager.sync_messages(account_id, self._current_folder_id, callback=on_synced)
+            self._refresh_messages(announce=True)
+            # The change may be to an older message, so follow up with a full check
+            if not self._full_sync_timer.isActive():
+                self._full_sync_timer.start()
 
     def _load_address_book(self, account_id: int):
         """Load contacts and users for email autocomplete."""
@@ -2511,7 +2431,12 @@ class MailbenchWindow(QMainWindow):
     # ==================== Message Methods ====================
 
     def _load_messages(self, account_id: int, folder_id: str):
-        """Load messages for a folder."""
+        """Load messages for a folder, showing them as they arrive."""
+        self.sync_manager.cancel_message_load()
+        self._messages_loading = False
+        self._full_sync_due = False
+        self._full_sync_timer.stop()
+        self._blocked_move_ids.clear()
         self._current_account_id = account_id
         self._current_folder_id = folder_id
         self._message_model.clear()
@@ -2546,33 +2471,43 @@ class MailbenchWindow(QMainWindow):
 
         self._statusbar.showMessage("Loading messages...")
 
-        def on_messages_synced(success, error=None, messages_data=None):
-            if success and messages_data:
-                # Filter out blocked senders
-                filtered_messages, blocked_msgs = self._filter_blocked_messages(
-                    messages_data, account_id
-                )
-                self._display_messages(filtered_messages)
-                msg_count = len(filtered_messages)
-                if blocked_msgs:
-                    self._statusbar.showMessage(
-                        f"{msg_count} messages ({len(blocked_msgs)} blocked)"
-                    )
-                else:
-                    self._statusbar.showMessage(f"{msg_count} messages")
-            elif error:
+        self._messages_loading = True
+        blocked_msgs = []
+
+        def on_page(messages_data, total_items):
+            page, blocked = self._split_blocked_messages(messages_data)
+            blocked_msgs.extend(blocked)
+            if self._message_model.rowCount() == 0 and not self._filter_entry.text():
+                self._display_messages(page)
+            else:
+                self._append_messages(page)
+            loaded = len(self._messages_by_id) + len(blocked_msgs)
+            self._statusbar.showMessage(f"Loading messages... {loaded} of {max(loaded, total_items)}")
+
+        def on_done(success, error):
+            self._messages_loading = False
+            # Moving messages earlier would shift the pages still to be loaded
+            self._move_blocked_messages(blocked_msgs, account_id)
+            if not success:
+                self._full_sync_due = True  # Let the next refresh fill in the rest
                 self._statusbar.showMessage(f"Error: {error}")
+                return
+            self._show_message_count(len(blocked_msgs))
 
-        self.sync_manager.sync_messages(account_id, folder_id, callback=on_messages_synced)
+        self.sync_manager.load_messages(account_id, folder_id, on_page, on_done)
 
-    def _display_messages(self, messages: list[dict]):
-        """Display messages in the list."""
+    def _append_messages(self, messages: list[dict]):
+        """Add messages to the end of the list."""
         for msg in messages:
             item_id = msg.get('item_id')
             if item_id:
                 self._messages_by_id[item_id] = msg
 
         self._message_model.add_messages(messages)
+
+    def _display_messages(self, messages: list[dict]):
+        """Display messages in the list and select the first one."""
+        self._append_messages(messages)
 
         # Auto-select first message and focus list for keyboard navigation
         if self._message_model.rowCount() > 0:
@@ -2584,6 +2519,18 @@ class MailbenchWindow(QMainWindow):
     def _filter_messages(self, text: str):
         """Filter messages by search text."""
         self._message_model.set_filter(text)
+        # While loading, the status bar shows the progress instead
+        if self._current_folder_id and not self._messages_loading:
+            self._show_message_count()
+
+    def _show_message_count(self, blocked: int = 0):
+        """Show the number of messages, as 'x of y' when filtered."""
+        text = f"{self._message_model.total_count():,} messages"
+        if self._message_model.is_filtered():
+            text = f"{self._message_model.rowCount():,} of {text}"
+        if blocked:
+            text += f" ({blocked:,} blocked)"
+        self._statusbar.showMessage(text)
 
     def _clear_filter(self):
         """Clear the filter."""
@@ -2618,6 +2565,10 @@ class MailbenchWindow(QMainWindow):
         self._skip_auto_mark_read = False
 
         self._current_message_id = msg.item_id
+        # Until the body arrives, don't let replies use the previous message's
+        self._current_message_full_data = None
+        self._current_body_html = None
+        self._remote_images_allowed = False
         self._update_message_actions(True)
         self._show_message_preview(msg)
 
@@ -2626,7 +2577,8 @@ class MailbenchWindow(QMainWindow):
             self.sync_manager.fetch_message_body(
                 self._current_account_id,
                 msg.item_id,
-                callback=self._on_body_fetched
+                callback=lambda success, data, error=None, item_id=msg.item_id:
+                    self._on_body_fetched(item_id, success, data, error)
             )
 
     def _on_message_double_clicked(self, index: QModelIndex):
@@ -2635,12 +2587,26 @@ class MailbenchWindow(QMainWindow):
         if not msg:
             return
 
+        account_id = self._current_account_id
         msg_data = self._messages_by_id.get(msg.item_id, {})
-        full_data = self._current_message_full_data if msg.item_id == self._current_message_id else {}
 
-        win = MessageWindow(self, msg_data, full_data, False, self._current_account_id)
-        win.show()
-        self._message_windows.append(win)
+        def open_window(full_data):
+            win = MessageWindow(self, msg_data, full_data, False, account_id)
+            win.show()
+            self._message_windows.append(win)
+
+        full_data = self._current_message_full_data
+        if full_data and full_data.get('item_id') == msg.item_id:
+            open_window(full_data)
+        elif account_id:
+            # Body hasn't arrived yet, so open the window once it has
+            def on_fetched(success, data, error=None):
+                if success and data:
+                    open_window(data)
+                else:
+                    self._statusbar.showMessage(f"Could not open message: {error or data}")
+
+            self.sync_manager.fetch_message_body(account_id, msg.item_id, callback=on_fetched)
 
     def _update_sender_verification(self, sender_email: str, sender_name: str):
         """Update sender verification indicator based on sender analysis.
@@ -2737,9 +2703,14 @@ class MailbenchWindow(QMainWindow):
         # Clear attachments
         self._clear_attachments_display()
 
-    def _on_body_fetched(self, success: bool, data: dict, error: str = None):
+    def _on_body_fetched(self, item_id: str, success: bool, data: dict, error: str = None):
         """Handle message body fetch completion."""
+        if item_id != self._current_message_id:
+            return  # Another message was selected meanwhile
+
         if not success or not data:
+            # Some failures pass the error in place of the data
+            error = html.escape(str(error or data or "Unknown error"))
             if self._use_webengine:
                 self._preview_body.setHtml(f"<html><body><p>Error loading message: {error}</p></body></html>")
             else:
@@ -2782,6 +2753,7 @@ class MailbenchWindow(QMainWindow):
 
         # Check if sender is trusted for remote images
         sender_trusted = self.blocklist_manager.is_trusted_sender(self._current_sender_email) if self._current_sender_email else False
+        self._remote_images_allowed = sender_trusted
 
         if self._use_webengine:
             # WebEngineView handles HTML natively
@@ -2831,8 +2803,7 @@ class MailbenchWindow(QMainWindow):
             self._images_banner.hide()
 
         # Start 3 second timer to mark as read (unless user manually marked unread)
-        item_id = data.get('item_id')
-        if item_id and self._current_account_id and not self._skip_auto_mark_read:
+        if self._current_account_id and not self._skip_auto_mark_read:
             self._pending_read_item_id = item_id
             self._read_timer.start(3000)  # 3 second delay
 
@@ -2859,6 +2830,7 @@ class MailbenchWindow(QMainWindow):
 
         self._images_banner.hide()
         self._images_blocked = False
+        self._remote_images_allowed = True
 
     def _mark_current_as_read(self):
         """Timer callback to mark the current message as read."""
@@ -3494,6 +3466,7 @@ class MailbenchWindow(QMainWindow):
         """Handle message moved."""
         if success:
             self._message_model.remove_message(item_id)
+            self._show_message_count()
             self._message_list.setFocus()
         else:
             self._statusbar.showMessage(f"Move failed: {error}")
@@ -3531,6 +3504,9 @@ class MailbenchWindow(QMainWindow):
 
         # Remove old compose widget if it exists
         if self._compose_widget:
+            if not self._compose_widget.confirm_discard():
+                self._preview_stack.setCurrentWidget(self._compose_widget)
+                return
             self._preview_stack.removeWidget(self._compose_widget)
             self._compose_widget.deleteLater()
             self._compose_widget = None
@@ -3554,7 +3530,7 @@ class MailbenchWindow(QMainWindow):
 
         # Set initial recipient if provided
         if initial_to:
-            self._compose_widget.to_edit.setText(initial_to)
+            self._compose_widget.set_initial_recipient(initial_to)
 
         # Add to stack and switch to it
         self._preview_stack.addWidget(self._compose_widget)
@@ -3580,9 +3556,18 @@ class MailbenchWindow(QMainWindow):
         """Create new message."""
         self._show_compose()
 
+    def _is_message_ready(self) -> bool:
+        """Check that the selected message is fully loaded, so it can be replied to."""
+        if not self._current_message_id:
+            return False
+        if not self._current_message_full_data:
+            self._statusbar.showMessage("The message hasn't loaded yet, try again in a moment")
+            return False
+        return True
+
     def _reply(self):
         """Reply to message."""
-        if not self._current_message_id or not self._current_message_full_data:
+        if not self._is_message_ready():
             return
 
         msg_data = self._messages_by_id.get(self._current_message_id, {})
@@ -3596,14 +3581,15 @@ class MailbenchWindow(QMainWindow):
             'to': full_data.get('to', ''),
             'body': full_data.get('body', ''),
             'body_type': full_data.get('body_type', 'text'),
-            'reply_all': False
+            'reply_all': False,
+            'allow_remote_images': self._remote_images_allowed
         }
 
         self._show_compose(reply_to=reply_data)
 
     def _reply_all(self):
         """Reply all."""
-        if not self._current_message_id or not self._current_message_full_data:
+        if not self._is_message_ready():
             return
 
         msg_data = self._messages_by_id.get(self._current_message_id, {})
@@ -3618,14 +3604,15 @@ class MailbenchWindow(QMainWindow):
             'cc': full_data.get('cc', ''),
             'body': full_data.get('body', ''),
             'body_type': full_data.get('body_type', 'text'),
-            'reply_all': True
+            'reply_all': True,
+            'allow_remote_images': self._remote_images_allowed
         }
 
         self._show_compose(reply_to=reply_data)
 
     def _forward(self):
         """Forward message."""
-        if not self._current_message_id or not self._current_message_full_data:
+        if not self._is_message_ready():
             return
 
         msg_data = self._messages_by_id.get(self._current_message_id, {})
@@ -3638,7 +3625,8 @@ class MailbenchWindow(QMainWindow):
             'date': msg_data.get('date_received', ''),
             'to': full_data.get('to', ''),
             'body': full_data.get('body', ''),
-            'body_type': full_data.get('body_type', 'text')
+            'body_type': full_data.get('body_type', 'text'),
+            'allow_remote_images': self._remote_images_allowed
         }
 
         self._show_compose(forward=forward_data)
@@ -3720,6 +3708,7 @@ class MailbenchWindow(QMainWindow):
                     self._current_message_id = None
                     self._clear_preview()
 
+                self._show_message_count()
                 self._message_list.setFocus()
 
         # Start deletions
@@ -3784,53 +3773,86 @@ class MailbenchWindow(QMainWindow):
         if self._refresh_count >= 30:
             self._refresh_count = 0
             self._load_folders(self._current_account_id)
+            self._full_sync_due = True
 
-        # Remember current selection
-        current_selection = self._current_message_id
+        self._refresh_messages()
 
-        def on_messages_synced(success, error=None, messages_data=None):
-            if not success or not messages_data:
+    def _full_check_mail(self):
+        """Check the whole current folder for changes."""
+        self._full_sync_due = True
+        self._refresh_messages()
+
+    def _refresh_messages(self, announce: bool = False):
+        """Update the message list from the server without disrupting the view.
+
+        Checks only the newest messages unless a full check is due.
+        """
+        account_id = self._current_account_id
+        folder_id = self._current_folder_id
+        if not account_id or not folder_id or account_id not in self.connected_accounts:
+            return
+        if self._messages_loading:
+            # Changes may affect pages that are already loaded
+            if announce:
+                self._full_sync_due = True
+            return
+
+        full = self._full_sync_due
+        load_token = self.sync_manager.message_load_token
+
+        def on_synced(success, error=None, messages_data=None, total_items=0):
+            if load_token != self.sync_manager.message_load_token:
+                return  # Folder was switched or reloaded meanwhile
+            if not success or messages_data is None:
+                if announce:
+                    self._statusbar.showMessage(f"Sync failed: {error}")
                 return
+            if not messages_data and total_items:
+                return  # Inconsistent response, don't clear the list
+
+            count = len(messages_data)
+            complete = full or (count < self.sync_manager.FIRST_PAGE_SIZE and count >= total_items)
+            if complete:
+                self._full_sync_due = False
+
+            messages, blocked = self._split_blocked_messages(messages_data)
+            self._move_blocked_messages(blocked, account_id)
 
             # Suppress auto-read during background sync
             self._suppress_auto_read = True
             try:
-                # Update the messages_by_id cache
-                new_ids = {m.get('item_id') for m in messages_data if m.get('item_id')}
-                old_ids = set(self._messages_by_id.keys())
+                added, removed_ids = self._message_model.sync_incrementally(messages, complete)
 
-                # Remove deleted from cache
-                for item_id in old_ids - new_ids:
-                    del self._messages_by_id[item_id]
+                if complete:
+                    self._messages_by_id.clear()
+                for item_id in removed_ids:
+                    self._messages_by_id.pop(item_id, None)
+                for msg in messages:
+                    self._messages_by_id[msg['item_id']] = msg
 
-                # Add/update in cache
-                for msg in messages_data:
-                    item_id = msg.get('item_id')
-                    if item_id:
-                        self._messages_by_id[item_id] = msg
-
-                # Incremental sync - no flashing
-                added, removed = self._message_model.sync_incrementally(messages_data)
-
-                # Restore selection if needed
-                if (added or removed) and current_selection and current_selection in self._messages_by_id:
+                if self._current_message_id in removed_ids:
+                    # Don't let the selection slide to a message that isn't being shown
+                    self._message_list.setCurrentIndex(QModelIndex())
+                    self._message_list.clearSelection()
+                elif (self._current_message_id in self._messages_by_id and
+                      not self._message_list.currentIndex().isValid()):
+                    # The list was reset, so select the shown message again
                     for row in range(self._message_model.rowCount()):
-                        idx = self._message_model.index(row, 0)
-                        msg = self._message_model.data(idx, Qt.ItemDataRole.DisplayRole)
-                        if msg and msg.item_id == current_selection:
-                            self._message_list.setCurrentIndex(idx)
+                        if self._message_model.get_message_at(row).item_id == self._current_message_id:
+                            self._message_list.setCurrentIndex(self._message_model.index(row, 0))
                             break
 
-                # Update status
                 if added > 0:
                     self._statusbar.showMessage(f"{added} new message(s)")
+                elif announce:
+                    self._show_message_count()
             finally:
                 self._suppress_auto_read = False
 
         self.sync_manager.sync_messages(
-            self._current_account_id,
-            self._current_folder_id,
-            callback=on_messages_synced
+            account_id, folder_id,
+            limit=-1 if full else self.sync_manager.FIRST_PAGE_SIZE,
+            callback=on_synced
         )
 
     def _add_account(self):
@@ -4015,6 +4037,9 @@ class MailbenchWindow(QMainWindow):
 
     def _restart_app(self):
         """Restart the application."""
+        if not self._confirm_close():
+            return
+
         self._save_geometry()
 
         # Start new process before closing
@@ -4182,43 +4207,53 @@ class MailbenchWindow(QMainWindow):
         if success and folder_id:
             self._junk_folder_id = folder_id
 
-    def _filter_blocked_messages(self, messages: list, account_id: int) -> tuple[list, list]:
-        """Filter out blocked senders and move their messages.
-
-        Returns (filtered_messages, blocked_messages).
-        """
-        if not self._junk_folder_id:
+    def _split_blocked_messages(self, messages: list) -> tuple[list, list]:
+        """Split the current folder's messages into (allowed, blocked) by sender."""
+        # Blocked messages belong in Junk, so show them there
+        if not self._junk_folder_id or self._current_folder_id == self._junk_folder_id:
             return messages, []
 
-        filtered = []
+        allowed = []
         blocked = []
-
         for msg in messages:
+            is_blocked, _ = self.blocklist_manager.is_blocked(msg.get('sender_email', ''))
+            (blocked if is_blocked else allowed).append(msg)
+
+        return allowed, blocked
+
+    def _move_blocked_messages(self, messages: list, account_id: int):
+        """Move blocked messages to the Junk folder, once each."""
+        for msg in messages:
+            item_id = msg.get('item_id')
+            if not item_id or item_id in self._blocked_move_ids:
+                continue
+            self._blocked_move_ids.add(item_id)
+            self.sync_manager.move_message(account_id, item_id, self._junk_folder_id)
+
+            # Increment blocked count
             sender_email = msg.get('sender_email', '')
-            is_blocked, match_type = self.blocklist_manager.is_blocked(sender_email)
-
-            if is_blocked:
-                blocked.append(msg)
-                # Move to Junk folder
-                item_id = msg.get('item_id')
-                if item_id:
-                    self.sync_manager.move_message(
-                        account_id, item_id, self._junk_folder_id
-                    )
-                    # Increment blocked count
-                    if match_type == 'domain' and '@' in sender_email:
-                        self.blocklist_manager.increment_blocked(
-                            sender_email.split('@')[1], True
-                        )
-                    else:
-                        self.blocklist_manager.increment_blocked(sender_email, False)
+            _, match_type = self.blocklist_manager.is_blocked(sender_email)
+            if match_type == 'domain' and '@' in sender_email:
+                self.blocklist_manager.increment_blocked(sender_email.split('@')[1], True)
             else:
-                filtered.append(msg)
+                self.blocklist_manager.increment_blocked(sender_email, False)
 
-        return filtered, blocked
+    def _confirm_close(self) -> bool:
+        """Ask before losing unsent messages in any window. Returns True if closing is fine."""
+        widgets = [self._compose_widget] + [win._compose_widget for win in self._message_windows if win.isVisible()]
+        widgets = [widget for widget in widgets if widget]
+        if all(widget.confirm_discard() for widget in widgets):
+            return True
+        for widget in widgets:
+            widget.keep_open()
+        return False
 
     def closeEvent(self, event):
         """Handle window close."""
+        if not self._confirm_close():
+            event.ignore()
+            return
+
         # Save blocklist data to server before closing
         self.blocklist_manager.save_all()
         self.blocklist_manager.stop_periodic_sync()

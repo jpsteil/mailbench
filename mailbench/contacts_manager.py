@@ -213,7 +213,10 @@ class ContactsManager:
 
     def update_contact(self, item_id: str, contact_data: dict,
                        callback: Optional[Callable] = None):
-        """Update a contact on server and in local DB."""
+        """Update a contact on server and in local DB.
+
+        contact_data holds only the changed fields.
+        """
         if not self._account_id:
             if callback:
                 callback(False, "Not initialized")
@@ -228,25 +231,12 @@ class ContactsManager:
             # Update local DB
             existing = self.db.get_contact(self._account_id, item_id)
             if existing:
-                emails_json = json.dumps(contact_data.get("email_addresses", []))
-                phones_json = json.dumps(contact_data.get("phone_numbers", []))
-
-                self.db.save_contact(
-                    account_id=self._account_id,
-                    folder_id=existing.get("folder_id", ""),
-                    item_id=item_id,
-                    common_name=contact_data.get("common_name"),
-                    first_name=contact_data.get("first_name"),
-                    last_name=contact_data.get("last_name"),
-                    company=contact_data.get("company"),
-                    job_title=contact_data.get("job_title"),
-                    department=contact_data.get("department"),
-                    email_addresses=emails_json,
-                    phone_numbers=phones_json,
-                    website=contact_data.get("website"),
-                    birthday=contact_data.get("birthday"),
-                    notes=contact_data.get("notes")
-                )
+                fields = {k: v for k, v in existing.items()
+                          if k not in ("id", "account_id", "item_id", "cached_at")}
+                for key, value in contact_data.items():
+                    if key in fields:
+                        fields[key] = json.dumps(value) if isinstance(value, list) else value
+                self.db.save_contact(account_id=self._account_id, item_id=item_id, **fields)
 
             if callback:
                 callback(True, None)

@@ -1,5 +1,6 @@
 """Qt Compose email widget for inline composition in preview pane."""
 
+import json
 import os
 import re
 import html as html_module
@@ -9,19 +10,24 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QComboBox, QTextEdit, QPushButton,
     QFileDialog, QMessageBox, QSizePolicy, QFrame, QCompleter,
-    QMenu, QToolButton, QApplication
+    QMenu, QToolButton, QApplication, QColorDialog, QInputDialog
 )
-from PySide6.QtCore import Qt, Signal, QStringListModel, QUrl
+from PySide6.QtCore import Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
 from PySide6.QtGui import (
     QFont, QTextCharFormat, QAction, QKeySequence, QTextCursor,
     QTextBlockFormat
 )
 
+from mailbench.addresses import (
+    format_address, is_valid_address, parse_email_address, separator_positions, split_addresses
+)
+from mailbench.html_safety import sanitize_html
+
 # Check for WebEngine availability
 HAS_WEBENGINE = False
 try:
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
     from PySide6.QtWebChannel import QWebChannel
     HAS_WEBENGINE = True
 except ImportError:
@@ -84,37 +90,55 @@ class RichTextEdit(QTextEdit):
 
 
 if HAS_WEBENGINE:
-    class WebEngineEditor(QWebEngineView):
-        """QWebEngineView-based rich text editor with contentEditable."""
+    class EditorPage(QWebEnginePage):
+        """Page that never navigates away from the editor."""
 
-        def __init__(self, parent=None, font_size=12):
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+            return is_main_frame and nav_type == QWebEnginePage.NavigationType.NavigationTypeTyped
+
+    class WebEngineEditor(QWebEngineView):
+        """QWebEngineView-based rich text editor with contentEditable.
+
+        Security: replies and forwards quote HTML written by other people, so page
+        scripts are disabled. The editor's own scripts run in a separate world.
+        """
+
+        # Must be an int for runJavaScript
+        _SCRIPT_WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value
+
+        def __init__(self, parent=None, font_size=12, allow_remote_images=True):
             super().__init__(parent)
             self._font_size = font_size
             self._html_content = ""
             self._ready = False
+            self._allow_remote_images = allow_remote_images
 
-            # Create page and allow JavaScript
-            page = QWebEnginePage(self)
+            page = EditorPage(self)
             self.setPage(page)
 
             # Enable settings needed for editing
             settings = self.settings()
-            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+            settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
             settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
             settings.setAttribute(QWebEngineSettings.WebAttribute.FocusOnNavigationEnabled, True)
-
-            # Load editable HTML template
-            self._load_editor()
 
             # Connect load finished to set ready flag
             self.loadFinished.connect(self._on_load_finished)
 
+            # Load editable HTML template
+            self._load_editor()
+
         def _load_editor(self):
             """Load the editable HTML template."""
+            # Unless allowed, don't load images from the internet, as they can be trackers.
+            # They stay in the message, so recipients still get them.
+            image_sources = "data: https: http:" if self._allow_remote_images else "data:"
             html = f'''<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; img-src {image_sources}">
 <style>
 body {{
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -125,34 +149,69 @@ body {{
 }}
 p {{ margin: 0; padding: 0; }}
 </style>
-<script>
-document.addEventListener('keydown', function(e) {{
-    if (e.key === 'Tab') {{
-        e.preventDefault();
-        document.execCommand('insertText', false, '\\t');
-    }}
-}});
-</script>
 </head>
 <body contenteditable="true" id="editor">
 </body>
 </html>'''
-            self.setHtml(html)
+            super().setHtml(html)
 
         def _on_load_finished(self, ok):
             """Called when page finishes loading."""
-            self._ready = ok
-            if ok and self._html_content:
+            if not ok or self._ready:
+                return
+            self._ready = True
+            self._run_js('''
+                const editor = document.getElementById("editor");
+                window.editorModified = false;
+                editor.addEventListener("input", () => { window.editorModified = true; });
+                document.addEventListener("keydown", (e) => {
+                    if (e.key === "Tab") {
+                        e.preventDefault();
+                        if (e.shiftKey) {
+                            document.execCommand("outdent", false, null);
+                        } else {
+                            document.execCommand("insertText", false, "\\t");
+                        }
+                    }
+                });
+            ''')
+            if self._html_content:
                 # Set any pending content
                 self._set_inner_html(self._html_content)
                 self._html_content = ""
 
+        def _run_js(self, script, callback=None):
+            """Run a script in the editor's own world, out of reach of the content."""
+            if callback:
+                self.page().runJavaScript(script, self._SCRIPT_WORLD, callback)
+            else:
+                self.page().runJavaScript(script, self._SCRIPT_WORLD)
+
+        def _run_js_sync(self, script, timeout_ms=5000):
+            """Run a script and wait for its result. Returns None if there is no answer."""
+            loop = QEventLoop()
+            result = [None]
+
+            def on_result(value):
+                result[0] = value
+                loop.quit()
+
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            timer.start(timeout_ms)
+            self._run_js(script, on_result)
+            loop.exec()
+            return result[0]
+
+        def isModified(self):
+            """Check if the user edited the content since it was set."""
+            # Without an answer, assume there is something to lose
+            return self._ready and self._run_js_sync('window.editorModified') is not False
+
         def _set_inner_html(self, html):
             """Set the innerHTML of the editor body."""
-            # Escape the HTML for JavaScript string
-            escaped = html.replace('\\', '\\\\').replace('`', '\\`').replace('$', '\\$')
-            js = f'document.getElementById("editor").innerHTML = `{escaped}`;'
-            self.page().runJavaScript(js)
+            self._run_js(f'document.getElementById("editor").innerHTML = {json.dumps(html)};')
 
         def setHtml(self, html):
             """Set HTML content (compatible with QTextEdit API)."""
@@ -168,38 +227,6 @@ document.addEventListener('keydown', function(e) {{
             else:
                 # Store for when ready
                 self._html_content = content
-                # Also call parent setHtml to load the template
-                super().setHtml(self._get_template_with_content(content))
-
-        def _get_template_with_content(self, content):
-            """Get the editor template with content pre-filled."""
-            return f'''<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<style>
-body {{
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-size: {self._font_size}pt;
-    margin: 8px;
-    padding: 0;
-    line-height: 1.2;
-}}
-p {{ margin: 0; padding: 0; }}
-</style>
-<script>
-document.addEventListener('keydown', function(e) {{
-    if (e.key === 'Tab') {{
-        e.preventDefault();
-        document.execCommand('insertText', false, '\\t');
-    }}
-}});
-</script>
-</head>
-<body contenteditable="true" id="editor">
-{content}
-</body>
-</html>'''
 
         def toHtml(self, callback=None):
             """Get HTML content asynchronously.
@@ -229,7 +256,7 @@ p {{ margin: 0; padding: 0; }}
 </html>'''
                     callback(full_html)
 
-                self.page().runJavaScript(
+                self._run_js(
                     'document.getElementById("editor").innerHTML',
                     handle_result
                 )
@@ -238,14 +265,12 @@ p {{ margin: 0; padding: 0; }}
         def toHtmlSync(self):
             """Get HTML content synchronously using event loop.
 
-            This blocks until the JavaScript returns.
+            Returns None if the editor hasn't loaded or doesn't answer.
             """
-            from PySide6.QtCore import QEventLoop
-            loop = QEventLoop()
-            result = [None]
-
-            def callback(html):
-                result[0] = f'''<!DOCTYPE html>
+            html = self._run_js_sync('document.getElementById("editor").innerHTML') if self._ready else None
+            if html is None:
+                return None
+            return f'''<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
@@ -262,22 +287,10 @@ p {{ margin: 0; padding: 0; }}
 {html}
 </body>
 </html>'''
-                loop.quit()
-
-            self.page().runJavaScript(
-                'document.getElementById("editor").innerHTML',
-                callback
-            )
-            loop.exec()
-            return result[0]
 
         def execCommand(self, command, value=None):
             """Execute a document.execCommand for formatting."""
-            if value:
-                js = f'document.execCommand("{command}", false, "{value}")'
-            else:
-                js = f'document.execCommand("{command}", false, null)'
-            self.page().runJavaScript(js)
+            self._run_js(f'document.execCommand({json.dumps(command)}, false, {json.dumps(value)})')
 
         def toggleBold(self):
             """Toggle bold formatting."""
@@ -295,12 +308,60 @@ p {{ margin: 0; padding: 0; }}
             """Insert unordered list."""
             self.execCommand("insertUnorderedList")
 
+        def insertNumberedList(self):
+            """Insert ordered list."""
+            self.execCommand("insertOrderedList")
+
+        def toggleStrikethrough(self):
+            """Toggle strikethrough formatting."""
+            self.execCommand("strikeThrough")
+
+        def alignLeft(self):
+            """Align text left."""
+            self.execCommand("justifyLeft")
+
+        def alignCenter(self):
+            """Align text center."""
+            self.execCommand("justifyCenter")
+
+        def alignRight(self):
+            """Align text right."""
+            self.execCommand("justifyRight")
+
+        def indent(self):
+            """Indent text."""
+            self.execCommand("indent")
+
+        def outdent(self):
+            """Outdent text."""
+            self.execCommand("outdent")
+
+        def setForeColor(self, color):
+            """Set text color."""
+            self.execCommand("foreColor", color)
+
+        def setBackColor(self, color):
+            """Set background/highlight color."""
+            self.execCommand("hiliteColor", color)
+
+        def insertLink(self, url):
+            """Insert a hyperlink."""
+            self.execCommand("createLink", url)
+
+        def removeLink(self):
+            """Remove hyperlink."""
+            self.execCommand("unlink")
+
+        def insertHorizontalRule(self):
+            """Insert horizontal rule."""
+            self.execCommand("insertHorizontalRule")
+
         def setFontSize(self, size):
             """Set font size."""
             self._font_size = size
             # fontSize command uses 1-7 scale, not pt
             # We'll use CSS instead
-            self.page().runJavaScript(
+            self._run_js(
                 f'document.getElementById("editor").style.fontSize = "{size}pt"'
             )
 
@@ -320,19 +381,19 @@ p {{ margin: 0; padding: 0; }}
         def setFocus(self):
             """Set focus to the editor."""
             super().setFocus()
-            self.page().runJavaScript('document.getElementById("editor").focus()')
+            self._run_js('document.getElementById("editor").focus()')
 
         def clear(self):
             """Clear the editor content."""
             if self._ready:
-                self.page().runJavaScript('document.getElementById("editor").innerHTML = ""')
+                self._run_js('document.getElementById("editor").innerHTML = ""')
             self._html_content = ""
 
         def setFont(self, font):
             """Set the editor font (compatibility method)."""
             self._font_size = font.pointSize()
             if self._ready:
-                self.page().runJavaScript(
+                self._run_js(
                     f'document.getElementById("editor").style.fontSize = "{self._font_size}pt"'
                 )
 
@@ -391,31 +452,21 @@ class AddressLineEdit(QLineEdit):
         for _, addr in sorted_addrs:
             name = addr.get('name', '')
             email = addr.get('email', '')
-            if name:
-                display = f"{name} <{email}>"
-            else:
-                display = email
-            self._addresses.append(display)
+            self._addresses.append(format_address(name, email))
 
         self._completer.setModel(QStringListModel(self._addresses, self._completer))
 
     def _get_current_prefix(self):
         """Get the text before the current address being typed."""
-        text = self.text()
         cursor_pos = self.cursorPosition()
-        text_before_cursor = text[:cursor_pos]
-        if ',' in text_before_cursor:
-            return text_before_cursor.rsplit(',', 1)[0] + ', '
-        return ""
+        before = [p for p in separator_positions(self.text()) if p < cursor_pos]
+        return self.text()[:before[-1]] + ', ' if before else ""
 
     def _get_current_address_text(self):
-        """Get the address currently being typed (after the last comma)."""
-        text = self.text()
+        """Get the address currently being typed (after the last separator)."""
         cursor_pos = self.cursorPosition()
-        text_before_cursor = text[:cursor_pos]
-        if ',' in text_before_cursor:
-            return text_before_cursor.rsplit(',', 1)[1].strip()
-        return text_before_cursor.strip()
+        before = [p for p in separator_positions(self.text()) if p < cursor_pos]
+        return self.text()[before[-1] + 1 if before else 0:cursor_pos].strip()
 
     def _on_text_changed(self, text):
         """Handle text changes to show completer for current address."""
@@ -430,15 +481,10 @@ class AddressLineEdit(QLineEdit):
     def _insert_completion(self, text):
         """Insert selected completion, handling comma-separated addresses."""
         prefix = self._get_current_prefix()
-        # Get any text after cursor (in case user is editing in the middle)
+        # Keep the addresses after the current one (in case user is editing in the middle)
         cursor_pos = self.cursorPosition()
-        full_text = self.text()
-        text_after_cursor = full_text[cursor_pos:]
-
-        # Find if there's more text after current address
-        suffix = ""
-        if ',' in text_after_cursor:
-            suffix = ',' + text_after_cursor.split(',', 1)[1]
+        after = [p for p in separator_positions(self.text()) if p >= cursor_pos]
+        suffix = self.text()[after[0]:] if after else ""
 
         self.setText(prefix + text + suffix)
         # Position cursor after the inserted address
@@ -467,6 +513,13 @@ class ComposeWidget(QWidget):
         self._default_attach_dir = default_attach_dir or ""
 
         self._is_dark = False  # Always light mode
+        self._sending = False
+        self._sent = False
+        self._closing = False  # Sent, or the user agreed to discard
+
+        # Quoted content comes from someone else, so be careful with its images
+        quoted = reply_to or forward
+        self._allow_remote_images = not quoted or quoted.get('allow_remote_images', False)
 
         self._create_ui()
         self._setup_shortcuts()
@@ -481,6 +534,8 @@ class ComposeWidget(QWidget):
             self._setup_new_message()
 
         # Store initial state for change detection
+        if not self._use_webengine:
+            self.body_edit.document().setModified(False)
         self._initial_state = self._get_current_state()
 
     def _create_ui(self):
@@ -496,9 +551,9 @@ class ComposeWidget(QWidget):
         title_bar.addWidget(self._title_label)
         title_bar.addStretch()
 
-        send_btn = QPushButton("Send")
-        send_btn.clicked.connect(self._send)
-        title_bar.addWidget(send_btn)
+        self._send_btn = QPushButton("Send")
+        self._send_btn.clicked.connect(self._send)
+        title_bar.addWidget(self._send_btn)
 
         attach_btn = QPushButton("Attach")
         attach_btn.clicked.connect(self._attach)
@@ -562,47 +617,155 @@ class ComposeWidget(QWidget):
 
         # Formatting toolbar
         format_bar = QHBoxLayout()
+        format_bar.setSpacing(2)
 
+        # Text style buttons
         self.bold_btn = QPushButton("B")
         self.bold_btn.setCheckable(True)
-        self.bold_btn.setFixedWidth(30)
+        self.bold_btn.setFixedWidth(28)
         self.bold_btn.setFont(QFont("", -1, QFont.Weight.Bold))
-        self.bold_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Skip in tab order
+        self.bold_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.bold_btn.setToolTip("Bold (Ctrl+B)")
         self.bold_btn.clicked.connect(self._toggle_bold)
         format_bar.addWidget(self.bold_btn)
 
         self.italic_btn = QPushButton("I")
         self.italic_btn.setCheckable(True)
-        self.italic_btn.setFixedWidth(30)
+        self.italic_btn.setFixedWidth(28)
         font = self.italic_btn.font()
         font.setItalic(True)
         self.italic_btn.setFont(font)
         self.italic_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.italic_btn.setToolTip("Italic (Ctrl+I)")
         self.italic_btn.clicked.connect(self._toggle_italic)
         format_bar.addWidget(self.italic_btn)
 
         self.underline_btn = QPushButton("U")
         self.underline_btn.setCheckable(True)
-        self.underline_btn.setFixedWidth(30)
+        self.underline_btn.setFixedWidth(28)
         font = self.underline_btn.font()
         font.setUnderline(True)
         self.underline_btn.setFont(font)
         self.underline_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.underline_btn.setToolTip("Underline (Ctrl+U)")
         self.underline_btn.clicked.connect(self._toggle_underline)
         format_bar.addWidget(self.underline_btn)
 
-        format_bar.addWidget(QLabel("  Size:"))
+        self.strike_btn = QPushButton("S")
+        self.strike_btn.setCheckable(True)
+        self.strike_btn.setFixedWidth(28)
+        font = self.strike_btn.font()
+        font.setStrikeOut(True)
+        self.strike_btn.setFont(font)
+        self.strike_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.strike_btn.setToolTip("Strikethrough")
+        self.strike_btn.clicked.connect(self._toggle_strikethrough)
+        format_bar.addWidget(self.strike_btn)
+
+        # Separator
+        format_bar.addSpacing(8)
+
+        # Font size
         self.size_combo = QComboBox()
         self.size_combo.addItems(["10", "12", "14", "16", "18", "20", "24", "28"])
         self.size_combo.setCurrentText("12")
+        self.size_combo.setFixedWidth(50)
         self.size_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.size_combo.setToolTip("Font Size")
         self.size_combo.currentTextChanged.connect(self._change_font_size)
         format_bar.addWidget(self.size_combo)
 
-        bullet_btn = QPushButton("• List")
+        # Text and highlight color
+        self._text_color_btn = QPushButton("A")
+        self._text_color_btn.setFixedWidth(28)
+        self._text_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._text_color_btn.setToolTip("Text Color")
+        self._text_color_btn.setStyleSheet("QPushButton { color: #c00; font-weight: bold; }")
+        self._text_color_btn.clicked.connect(self._pick_text_color)
+        format_bar.addWidget(self._text_color_btn)
+
+        self._highlight_btn = QPushButton("H")
+        self._highlight_btn.setFixedWidth(28)
+        self._highlight_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._highlight_btn.setToolTip("Highlight Color")
+        self._highlight_btn.setStyleSheet("QPushButton { background-color: #ff0; }")
+        self._highlight_btn.clicked.connect(self._pick_highlight_color)
+        format_bar.addWidget(self._highlight_btn)
+
+        # Separator
+        format_bar.addSpacing(8)
+
+        # Lists
+        bullet_btn = QPushButton("•")
+        bullet_btn.setFixedWidth(28)
         bullet_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bullet_btn.setToolTip("Bullet List")
         bullet_btn.clicked.connect(self._insert_bullet)
         format_bar.addWidget(bullet_btn)
+
+        numbered_btn = QPushButton("1.")
+        numbered_btn.setFixedWidth(28)
+        numbered_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        numbered_btn.setToolTip("Numbered List")
+        numbered_btn.clicked.connect(self._insert_numbered_list)
+        format_bar.addWidget(numbered_btn)
+
+        # Indent/Outdent
+        outdent_btn = QPushButton("<")
+        outdent_btn.setFixedWidth(28)
+        outdent_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        outdent_btn.setToolTip("Decrease Indent (Shift+Tab)")
+        outdent_btn.clicked.connect(self._outdent)
+        format_bar.addWidget(outdent_btn)
+
+        indent_btn = QPushButton(">")
+        indent_btn.setFixedWidth(28)
+        indent_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        indent_btn.setToolTip("Increase Indent (Tab)")
+        indent_btn.clicked.connect(self._indent)
+        format_bar.addWidget(indent_btn)
+
+        # Separator
+        format_bar.addSpacing(8)
+
+        # Alignment
+        align_left_btn = QPushButton("L")
+        align_left_btn.setFixedWidth(28)
+        align_left_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        align_left_btn.setToolTip("Align Left")
+        align_left_btn.clicked.connect(self._align_left)
+        format_bar.addWidget(align_left_btn)
+
+        align_center_btn = QPushButton("C")
+        align_center_btn.setFixedWidth(28)
+        align_center_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        align_center_btn.setToolTip("Align Center")
+        align_center_btn.clicked.connect(self._align_center)
+        format_bar.addWidget(align_center_btn)
+
+        align_right_btn = QPushButton("R")
+        align_right_btn.setFixedWidth(28)
+        align_right_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        align_right_btn.setToolTip("Align Right")
+        align_right_btn.clicked.connect(self._align_right)
+        format_bar.addWidget(align_right_btn)
+
+        # Separator
+        format_bar.addSpacing(8)
+
+        # Link and horizontal rule
+        link_btn = QPushButton("Link")
+        link_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        link_btn.setToolTip("Insert Link")
+        link_btn.clicked.connect(self._insert_link)
+        format_bar.addWidget(link_btn)
+
+        hr_btn = QPushButton("—")
+        hr_btn.setFixedWidth(28)
+        hr_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        hr_btn.setToolTip("Horizontal Line")
+        hr_btn.clicked.connect(self._insert_hr)
+        format_bar.addWidget(hr_btn)
 
         format_bar.addStretch()
         layout.addLayout(format_bar)
@@ -610,7 +773,9 @@ class ComposeWidget(QWidget):
         # Body editor - use WebEngine if available for proper HTML/image support
         # Use base font size for content, apply zoom separately for display only
         if HAS_WEBENGINE:
-            self.body_edit = WebEngineEditor(font_size=self._font_size)
+            self.body_edit = WebEngineEditor(
+                font_size=self._font_size, allow_remote_images=self._allow_remote_images
+            )
             self.body_edit.setZoomFactor(self._zoom)  # Zoom is display-only
             self._use_webengine = True
         else:
@@ -746,6 +911,102 @@ class ComposeWidget(QWidget):
             self.body_edit.insertBullet()
         else:
             self.body_edit.insertPlainText("• ")
+
+    def _insert_numbered_list(self):
+        """Insert numbered list."""
+        if self._use_webengine:
+            self.body_edit.insertNumberedList()
+        else:
+            self.body_edit.insertPlainText("1. ")
+
+    def _toggle_strikethrough(self):
+        """Toggle strikethrough formatting."""
+        if self._use_webengine:
+            self.body_edit.toggleStrikethrough()
+        else:
+            fmt = QTextCharFormat()
+            fmt.setFontStrikeOut(not self.body_edit.currentCharFormat().fontStrikeOut())
+            self._merge_format(fmt)
+
+    def _align_left(self):
+        """Align text left."""
+        if self._use_webengine:
+            self.body_edit.alignLeft()
+        else:
+            self.body_edit.setAlignment(Qt.AlignmentFlag.AlignLeft)
+
+    def _align_center(self):
+        """Align text center."""
+        if self._use_webengine:
+            self.body_edit.alignCenter()
+        else:
+            self.body_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def _align_right(self):
+        """Align text right."""
+        if self._use_webengine:
+            self.body_edit.alignRight()
+        else:
+            self.body_edit.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+    def _indent(self):
+        """Indent text."""
+        if self._use_webengine:
+            self.body_edit.indent()
+
+    def _outdent(self):
+        """Outdent text."""
+        if self._use_webengine:
+            self.body_edit.outdent()
+
+    def _pick_text_color(self):
+        """Pick text color."""
+        color = QColorDialog.getColor(parent=self)
+        if color.isValid():
+            if self._use_webengine:
+                self.body_edit.setForeColor(color.name())
+            else:
+                fmt = QTextCharFormat()
+                fmt.setForeground(color)
+                self._merge_format(fmt)
+
+    def _pick_highlight_color(self):
+        """Pick highlight/background color."""
+        color = QColorDialog.getColor(parent=self)
+        if color.isValid():
+            if self._use_webengine:
+                self.body_edit.setBackColor(color.name())
+            else:
+                fmt = QTextCharFormat()
+                fmt.setBackground(color)
+                self._merge_format(fmt)
+
+    def _insert_link(self):
+        """Insert a hyperlink."""
+        url, ok = QInputDialog.getText(self, "Insert Link", "URL:")
+        if ok and url:
+            if not url.startswith(('http://', 'https://', 'mailto:')):
+                url = 'https://' + url
+            if self._use_webengine:
+                self.body_edit.insertLink(url)
+            else:
+                cursor = self.body_edit.textCursor()
+                if cursor.hasSelection():
+                    fmt = QTextCharFormat()
+                    fmt.setAnchor(True)
+                    fmt.setAnchorHref(url)
+                    fmt.setForeground(Qt.GlobalColor.blue)
+                    fmt.setFontUnderline(True)
+                    cursor.mergeCharFormat(fmt)
+                else:
+                    self.body_edit.insertHtml(f'<a href="{url}">{url}</a>')
+
+    def _insert_hr(self):
+        """Insert horizontal rule."""
+        if self._use_webengine:
+            self.body_edit.insertHorizontalRule()
+        else:
+            self.body_edit.insertHtml('<hr>')
 
     def _paste(self):
         """Paste clipboard contents at cursor position."""
@@ -1040,10 +1301,8 @@ class ComposeWidget(QWidget):
         from_email = original_message.get('from_email', '')
 
         # Set To field
-        if from_name and from_email:
-            self.to_edit.setText(f"{from_name} <{from_email}>")
-        elif from_email:
-            self.to_edit.setText(from_email)
+        if from_email:
+            self.to_edit.setText(format_address(from_name, from_email))
 
         # Reply All - add CC
         if reply_all:
@@ -1053,19 +1312,13 @@ class ComposeWidget(QWidget):
                 my_email = self._accounts[idx].get('email', '').lower()
 
             cc_list = []
-            original_to = original_message.get('to', '')
-            original_cc = original_message.get('cc', '')
-
-            for addr in (original_to + ',' + original_cc).split(','):
-                addr = addr.strip()
-                if not addr:
-                    continue
-                addr_lower = addr.lower()
-                if my_email and my_email in addr_lower:
-                    continue
-                if from_email and from_email.lower() in addr_lower:
-                    continue
-                cc_list.append(addr)
+            seen = {my_email, from_email.lower()}
+            for recipients in (original_message.get('to', ''), original_message.get('cc', '')):
+                for addr in split_addresses(recipients):
+                    email = parse_email_address(addr)[1].lower()
+                    if email not in seen:
+                        seen.add(email)
+                        cc_list.append(addr)
 
             if cc_list:
                 self.cc_edit.setText(', '.join(cc_list))
@@ -1090,13 +1343,13 @@ class ComposeWidget(QWidget):
             except Exception:
                 pass
 
-        sender_str = f"{from_name} &lt;{from_email}&gt;" if from_name else html_module.escape(from_email)
+        sender_str = f"{html_module.escape(from_name)} &lt;{html_module.escape(from_email)}&gt;" if from_name else html_module.escape(from_email)
         quote_header = f"On {date}, {sender_str} wrote:" if date else f"{sender_str} wrote:"
 
         # Preserve HTML body or convert plain text to HTML
         if body_type == 'html':
             # Strip outer html/body tags but keep the content
-            body_html = orig_body
+            body_html = sanitize_html(orig_body)
             # Remove doctype, html, head, body tags but keep content
             body_html = re.sub(r'<!DOCTYPE[^>]*>', '', body_html, flags=re.IGNORECASE)
             body_html = re.sub(r'<html[^>]*>', '', body_html, flags=re.IGNORECASE)
@@ -1180,7 +1433,7 @@ class ComposeWidget(QWidget):
         # Preserve HTML body or convert plain text to HTML
         if body_type == 'html':
             # Strip outer html/body tags but keep the content
-            body_html = body
+            body_html = sanitize_html(body)
             # Remove doctype, html, head, body tags but keep content
             body_html = re.sub(r'<!DOCTYPE[^>]*>', '', body_html, flags=re.IGNORECASE)
             body_html = re.sub(r'<html[^>]*>', '', body_html, flags=re.IGNORECASE)
@@ -1240,9 +1493,21 @@ class ComposeWidget(QWidget):
             html = self.body_edit.toHtmlSync()
         else:
             html = self.body_edit.toHtml()
+        if html is None:
+            return None
 
         # Web-safe sans-serif font stack
         font_stack = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+
+        # Normalize font-size in style blocks to standard email size
+        # Remove user's editing font-size preference, let email clients use defaults
+        # This removes font-size from CSS body style (e.g., "font-size: 16pt;")
+        html = re.sub(
+            r'(body\s*\{[^}]*?)font-size:\s*\d+(?:pt|px)[^;]*;',
+            r'\1',
+            html,
+            flags=re.IGNORECASE
+        )
 
         # Replace Qt's font-family declarations with web-safe fonts
         # Qt outputs things like: font-family:'Sans Serif'; or font-family:"Sans Serif";
@@ -1250,6 +1515,14 @@ class ComposeWidget(QWidget):
             r"font-family:['\"]?[^;'\"]+['\"]?;",
             f"font-family: {font_stack};",
             html
+        )
+
+        # Remove any inline font-size from body tag
+        html = re.sub(
+            r'(<body[^>]*style="[^"]*)font-size:\s*[^;]+;\s*',
+            r'\1',
+            html,
+            flags=re.IGNORECASE
         )
 
         # Add inline style to body tag for clients that inherit from body
@@ -1279,26 +1552,40 @@ class ComposeWidget(QWidget):
 
     def _send(self):
         """Send the message."""
-        to = self.to_edit.text().strip()
-        if not to:
+        if self._sending or self._closing:
+            return
+
+        to_list = split_addresses(self.to_edit.text())
+        cc_list = split_addresses(self.cc_edit.text())
+        if not to_list:
             QMessageBox.warning(self, "Error", "To field is required")
             return
 
-        to_list = [addr.strip() for addr in to.split(',') if addr.strip()]
-        cc = self.cc_edit.text().strip()
-        cc_list = [addr.strip() for addr in cc.split(',') if addr.strip()] if cc else []
-
-        subject = self.subject_edit.text().strip()
-        body = self._get_html_body()
+        invalid = [addr for addr in to_list + cc_list if not is_valid_address(addr)]
+        if invalid:
+            QMessageBox.warning(
+                self, "Error",
+                "These are not complete email addresses:\n\n" + "\n".join(invalid) +
+                '\n\nNames containing a comma need quotes, like "Smith, John" <john@example.com>'
+            )
+            return
 
         from_idx = self.from_combo.currentIndex()
         if from_idx < 0 or from_idx >= len(self._accounts):
             QMessageBox.warning(self, "Error", "Please select a From account")
             return
 
-        account_id = self._accounts[from_idx]['id']
+        # Set before reading the body, as that keeps processing clicks while waiting
+        self._set_sending(True)
 
-        self._title_label.setText("Sending...")
+        subject = self.subject_edit.text().strip()
+        body = self._get_html_body()
+        if body is None:
+            self._set_sending(False)
+            QMessageBox.warning(self, "Error", "Could not read the message text. It was not sent, please try again.")
+            return
+
+        account_id = self._accounts[from_idx]['id']
 
         self.sync_manager.send_message(
             account_id=account_id,
@@ -1310,43 +1597,80 @@ class ComposeWidget(QWidget):
             callback=self._on_sent
         )
 
+    def _set_sending(self, sending: bool):
+        """Update the state so a message can't be sent twice."""
+        self._sending = sending
+        self._send_btn.setEnabled(not sending)
+        self._title_label.setText("Sending..." if sending else self._compose_type)
+
     def _on_sent(self, success, message):
         """Handle send completion."""
+        if self._closing:
+            return  # Closed while sending
+
+        self._set_sending(False)
         if success:
+            self._sent = self._closing = True
             self.message_sent.emit()
         else:
             QMessageBox.warning(self, "Error", f"Failed to send: {message}")
-            self._title_label.setText(self._compose_type)
 
     def _get_current_state(self):
-        """Get current state of all fields for change detection."""
-        if self._use_webengine:
-            body_html = self.body_edit.toHtmlSync()
-        else:
-            body_html = self.body_edit.toHtml()
+        """Get current state of all fields except the body, for change detection."""
         return {
             'to': self.to_edit.text(),
             'cc': self.cc_edit.text(),
             'subject': self.subject_edit.text(),
-            'body': body_html,
             'from_idx': self.from_combo.currentIndex(),
             'attachments': len(self._attachments)
         }
 
     def _has_changes(self):
         """Check if any fields have changed from initial state."""
-        current = self._get_current_state()
-        return current != self._initial_state
+        if self._get_current_state() != self._initial_state:
+            return True
+        if self._use_webengine:
+            return self.body_edit.isModified()
+        return self.body_edit.document().isModified()
+
+    def set_initial_recipient(self, address):
+        """Fill in the To field without counting it as a change."""
+        self.to_edit.setText(address)
+        self._initial_state = self._get_current_state()
+
+    def confirm_discard(self) -> bool:
+        """Ask before losing an unsent message. Returns True if it can be closed."""
+        if self._closing:
+            return True
+        if self._sending:
+            question = "This message is still being sent. Close it anyway?"
+        elif self._has_changes():
+            question = "Discard this message?"
+        else:
+            question = None
+
+        if question:
+            result = QMessageBox.question(
+                self, "Discard", question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if result != QMessageBox.StandardButton.Yes:
+                return False
+            if self._closing:
+                return True  # Sent while the question was open
+
+        self._closing = True
+        return True
+
+    def keep_open(self):
+        """Undo confirm_discard, when closing was cancelled elsewhere."""
+        self._closing = self._sent
 
     def _discard(self):
         """Discard message."""
-        # Only confirm if content has actually changed
-        if self._has_changes():
-            result = QMessageBox.question(self, "Discard", "Discard this message?")
-            if result != QMessageBox.StandardButton.Yes:
-                return
-
-        self.compose_cancelled.emit()
+        if not self._closing and self.confirm_discard():
+            self.compose_cancelled.emit()
 
     def focus_to_field(self):
         """Focus the To field."""

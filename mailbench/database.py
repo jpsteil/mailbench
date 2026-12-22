@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 try:
@@ -47,6 +48,9 @@ class Database:
             db_path = data_dir / "mailbench.db"
 
         self.db_path = db_path
+        # (emails, domains) of blocked senders, loaded on first use
+        self._blocked_cache = None
+        self._blocked_cache_lock = threading.Lock()
         self._init_db()
 
     def _get_conn(self):
@@ -946,6 +950,7 @@ class Database:
                     VALUES (?)
                 """, (domain,))
                 conn.commit()
+                self._invalidate_blocked_cache()
                 return True
             except sqlite3.IntegrityError:
                 return False
@@ -962,6 +967,7 @@ class Database:
                     VALUES (?)
                 """, (email,))
                 conn.commit()
+                self._invalidate_blocked_cache()
                 return True
             except sqlite3.IntegrityError:
                 return False
@@ -974,6 +980,7 @@ class Database:
                 (domain,)
             )
             conn.commit()
+            self._invalidate_blocked_cache()
 
     def remove_blocked_email(self, email: str):
         """Remove an email from blocklist."""
@@ -983,6 +990,22 @@ class Database:
                 (email,)
             )
             conn.commit()
+            self._invalidate_blocked_cache()
+
+    def _invalidate_blocked_cache(self):
+        """Drop the in-memory blocklist. Call after committing any blocklist change."""
+        with self._blocked_cache_lock:
+            self._blocked_cache = None
+
+    def _get_blocked_sets(self) -> tuple[set, set]:
+        """Get (emails, domains) of blocked senders, lowercased, cached in memory."""
+        with self._blocked_cache_lock:
+            if self._blocked_cache is None:
+                with self._get_conn() as conn:
+                    emails = {row[0].lower() for row in conn.execute("SELECT email FROM blocked_emails")}
+                    domains = {row[0].lower() for row in conn.execute("SELECT domain FROM blocked_domains")}
+                self._blocked_cache = (emails, domains)
+            return self._blocked_cache
 
     def is_blocked(self, sender_email: str) -> tuple[bool, str]:
         """Check if a sender is blocked (by email or domain).
@@ -992,25 +1015,13 @@ class Database:
         if not sender_email:
             return False, None
         sender_email = sender_email.strip().lower()
+        emails, domains = self._get_blocked_sets()
 
         # Check email first (more specific)
-        with self._get_conn() as conn:
-            cursor = conn.execute(
-                "SELECT 1 FROM blocked_emails WHERE email = ? COLLATE NOCASE",
-                (sender_email,)
-            )
-            if cursor.fetchone():
-                return True, 'email'
-
-            # Check domain
-            if '@' in sender_email:
-                domain = sender_email.split('@')[1]
-                cursor = conn.execute(
-                    "SELECT 1 FROM blocked_domains WHERE domain = ? COLLATE NOCASE",
-                    (domain,)
-                )
-                if cursor.fetchone():
-                    return True, 'domain'
+        if sender_email in emails:
+            return True, 'email'
+        if '@' in sender_email and sender_email.split('@')[1] in domains:
+            return True, 'domain'
 
         return False, None
 
@@ -1033,6 +1044,7 @@ class Database:
             conn.execute("DELETE FROM blocked_domains")
             conn.execute("DELETE FROM blocked_emails")
             conn.commit()
+            self._invalidate_blocked_cache()
 
     def bulk_add_blocked_domains(self, entries: list):
         """Bulk add blocked domains from server sync.
@@ -1050,6 +1062,7 @@ class Database:
                     VALUES (?, ?, ?)
                 """, (domain, entry.get('blocked_count', 0), entry.get('last_blocked')))
             conn.commit()
+            self._invalidate_blocked_cache()
 
     def bulk_add_blocked_emails(self, entries: list):
         """Bulk add blocked emails from server sync.
@@ -1067,6 +1080,7 @@ class Database:
                     VALUES (?, ?, ?)
                 """, (email, entry.get('blocked_count', 0), entry.get('last_blocked')))
             conn.commit()
+            self._invalidate_blocked_cache()
 
     # ==================== Allowed Domains ====================
 

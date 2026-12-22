@@ -1,6 +1,8 @@
 """Contact detail view for viewing and editing contacts."""
 
 import json
+import re
+from datetime import datetime
 from typing import Optional, List
 
 from PySide6.QtCore import Qt, Signal
@@ -61,6 +63,7 @@ class MultiValueEditor(QWidget):
         self._field_type = field_type
         self._entries: List[dict] = []
         self._widgets: List[tuple] = []  # (line_edit, type_combo, remove_btn)
+        self._types = {}  # line_edit -> type given by the server
         self._edit_mode = False
         self._setup_ui()
 
@@ -77,6 +80,7 @@ class MultiValueEditor(QWidget):
                 if widget:
                     widget.deleteLater()
         self._widgets.clear()
+        self._types.clear()
 
         self._entries = values if values else []
 
@@ -120,6 +124,7 @@ class MultiValueEditor(QWidget):
             row.addWidget(remove_btn)
 
         self._widgets.append((line_edit, type_label, remove_btn))
+        self._types[line_edit] = entry.get("type", "work")
 
         container = QWidget()
         container.setLayout(row)
@@ -143,10 +148,8 @@ class MultiValueEditor(QWidget):
         for line_edit, type_label, _ in self._widgets:
             text = line_edit.text().strip()
             if text:
-                if self._field_type == "email":
-                    values.append({"address": text, "type": "work"})
-                else:
-                    values.append({"number": text, "type": "work"})
+                key = "address" if self._field_type == "email" else "number"
+                values.append({key: text, "type": self._types[line_edit]})
         return values
 
     def set_edit_mode(self, enabled: bool):
@@ -387,7 +390,7 @@ class ContactDetailView(QWidget):
 
         # Other
         self._website_edit.setText(self._contact.get("website", "") or "")
-        self._birthday_edit.setText(self._contact.get("birthday", "") or "")
+        self._birthday_edit.setText(self._format_birthday(self._contact.get("birthday")))
 
         # Notes
         self._notes_edit.setText(self._contact.get("notes", "") or "")
@@ -461,7 +464,6 @@ class ContactDetailView(QWidget):
 
         # Gather data from form
         contact_data = {
-            "item_id": self._contact.get("item_id", ""),
             "common_name": self._name_edit.text().strip(),
             "company": self._company_edit.text().strip(),
             "job_title": self._job_title_edit.text().strip(),
@@ -473,8 +475,60 @@ class ContactDetailView(QWidget):
             "phone_numbers": self._phone_editor.get_values(),
         }
 
+        birthday = contact_data["birthday"]
+        if birthday and not self._is_date(birthday):
+            QMessageBox.warning(self, "Invalid Birthday", "Please enter the birthday as YYYY-MM-DD.")
+            return
+
+        item_id = self._contact.get("item_id", "")
+        if item_id:
+            # Send only what changed, so nothing else can be overwritten
+            original = self._get_original_values()
+            contact_data = {k: v for k, v in contact_data.items() if v != original[k]}
+            if not contact_data:
+                self._cancel_edit()
+                return
+        if contact_data.get("birthday"):
+            contact_data["birthday"] = contact_data["birthday"].replace("-", "") + "T000000+0000"
+        contact_data["item_id"] = item_id
+
         self._edit_mode = False
         self.saveRequested.emit(contact_data)
+
+    @staticmethod
+    def _is_date(text: str) -> bool:
+        """Check for a valid YYYY-MM-DD date."""
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").strftime("%Y-%m-%d") == text
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _format_birthday(value: Optional[str]) -> str:
+        """Convert a server date like 19800131T000000+0000 to YYYY-MM-DD."""
+        match = re.match(r"(\d{4})(\d{2})(\d{2})(?:T|$)", value or "")
+        return "-".join(match.groups()) if match else value or ""
+
+    def _get_original_values(self) -> dict:
+        """Get the contact's values as the form showed them before editing."""
+        values = {key: (self._contact.get(key) or "").strip()
+                  for key in ("common_name", "company", "job_title", "department", "website", "notes")}
+        if not values["common_name"]:
+            first = self._contact.get("first_name") or ""
+            last = self._contact.get("last_name") or ""
+            values["common_name"] = f"{first} {last}".strip()
+        values["notes"] = values["notes"].replace("\r\n", "\n")
+        values["birthday"] = self._format_birthday(self._contact.get("birthday"))
+        for key, value_key in (("email_addresses", "address"), ("phone_numbers", "number")):
+            entries = self._contact.get(key) or []
+            if isinstance(entries, str):
+                try:
+                    entries = json.loads(entries)
+                except json.JSONDecodeError:
+                    entries = []
+            values[key] = [{value_key: e.get(value_key, "").strip(), "type": e.get("type", "work")}
+                           for e in entries if e.get(value_key, "").strip()]
+        return values
 
     def _delete_contact(self):
         """Delete the contact after confirmation."""

@@ -11,24 +11,7 @@ from urllib.parse import urljoin
 import re
 import requests
 
-
-def parse_email_address(addr: str) -> tuple[str, str]:
-    """Parse an email address string into (name, email).
-
-    Handles formats like:
-    - "email@example.com" -> ("", "email@example.com")
-    - "Name <email@example.com>" -> ("Name", "email@example.com")
-    - "<email@example.com>" -> ("", "email@example.com")
-    """
-    addr = addr.strip()
-    # Match "Name <email>" or "<email>" format
-    match = re.match(r'^(?:([^<]*?)\s*)?<([^>]+)>$', addr)
-    if match:
-        name = (match.group(1) or "").strip()
-        email = match.group(2).strip()
-        return (name, email)
-    # Plain email address
-    return ("", addr)
+from mailbench.addresses import format_address, parse_email_address
 
 
 def clean_error_message(msg: str) -> str:
@@ -315,7 +298,8 @@ class SyncManager:
         self.db = db
         self.root = root
         self.executor = ThreadPoolExecutor(max_workers=4)
-        self._sync_in_progress: Dict[int, bool] = {}
+        self._sync_in_progress: Dict[tuple, bool] = {}  # (account_id, folder_id) -> syncing
+        self._message_load_token = 0  # Bumped to cancel the running folder load
         self._shutdown = False
         self._change_listeners: Dict[int, bool] = {}  # account_id -> listening
         self._sync_keys: Dict[int, Dict] = {}  # account_id -> syncKey
@@ -388,91 +372,166 @@ class SyncManager:
             return "quarantine"
         return "custom"
 
-    def sync_messages(self, account_id: int, folder_id: str, limit: int = -1,
-                      callback: Optional[Callable] = None):
-        """Sync messages from a folder in background."""
-        if self._sync_in_progress.get(account_id):
-            return
+    # Only the fields needed for list display (47x faster than whole messages!)
+    MESSAGE_LIST_FIELDS = ["id", "subject", "from", "to", "receiveDate", "isSeen",
+                           "hasAttachment", "isFlagged", "isAnswered", "isForwarded"]
+    FIRST_PAGE_SIZE = 100
+    PAGE_SIZE = 1000
+    # Pages overlap so messages deleted on the server mid-load don't cause gaps
+    PAGE_OVERLAP = 20
 
-        self._sync_in_progress[account_id] = True
+    def _query_message_list(self, session, folder_id: str, start: int, limit: int) -> tuple[List[Dict], int]:
+        """Fetch one slice of a folder's message list, newest first.
+
+        Returns (messages_data, total_items).
+        """
+        result = session.call("Mails.get", {
+            "folderIds": [folder_id],
+            "query": {
+                "fields": self.MESSAGE_LIST_FIELDS,
+                "start": start,
+                "limit": limit,
+                "orderBy": [{"columnName": "receiveDate", "direction": "Desc", "caseSensitive": False}]
+            }
+        })
+        messages = result.get("list", [])
+        return self._parse_message_list(messages), result.get("totalItems", 0)
+
+    @staticmethod
+    def _parse_message_list(messages: List[Dict]) -> List[Dict]:
+        """Convert Kerio list entries to the dicts used by the UI."""
+        messages_data = []
+        for msg in messages:
+            item_id = msg.get("id", "")
+            if not item_id:
+                continue
+
+            # Parse sender
+            sender = msg.get("from", {})
+            sender_name = sender.get("name", "")
+            sender_email = sender.get("address", "")
+
+            # Parse recipients for sent/drafts folder display
+            to_list = msg.get("to", [])
+            if to_list:
+                # Get first recipient for display
+                first_to = to_list[0] if isinstance(to_list, list) else {}
+                to_name = first_to.get("name", "") if isinstance(first_to, dict) else ""
+                to_email = first_to.get("address", "") if isinstance(first_to, dict) else str(first_to)
+                to_count = len(to_list) if isinstance(to_list, list) else 1
+            else:
+                to_name = ""
+                to_email = ""
+                to_count = 0
+
+            # Check for attachments - Kerio may use different field names
+            has_attachments = (msg.get("hasAttachment", False) or
+                              msg.get("hasAttachments", False) or
+                              bool(msg.get("attachments", [])))
+
+            messages_data.append({
+                "item_id": item_id,
+                "subject": msg.get("subject", ""),
+                "sender_name": sender_name,
+                "sender_email": sender_email,
+                "to_name": to_name,
+                "to_email": to_email,
+                "to_count": to_count,
+                "date_received": msg.get("receiveDate", ""),
+                "is_read": msg.get("isSeen", False),
+                "has_attachments": has_attachments,
+                "is_flagged": msg.get("isFlagged", False),
+                "is_answered": msg.get("isAnswered", False),
+                "is_forwarded": msg.get("isForwarded", False)
+            })
+        return messages_data
+
+    @property
+    def message_load_token(self) -> int:
+        """Identifies the current folder load; changes when a new one starts."""
+        return self._message_load_token
+
+    def cancel_message_load(self):
+        """Cancel the running folder load. Its remaining callbacks are not called."""
+        self._message_load_token += 1
+
+    def load_messages(self, account_id: int, folder_id: str,
+                      on_page: Callable, on_done: Callable):
+        """Load a folder's message list page by page in background, newest first.
+
+        Calls on_page(messages_data, total_items) as each page arrives, then
+        on_done(success, error). Cancels any earlier load. Call from the UI thread.
+        """
+        self.cancel_message_load()
+        token = self._message_load_token
+
+        def notify(callback, *args):
+            # Check again on the UI thread, as the user may have switched folders
+            def run():
+                if token == self._message_load_token:
+                    callback(*args)
+            self._ui_callback(run)
+
+        def do_load():
+            try:
+                session = self.pool.get_session(account_id)
+                if not session:
+                    notify(on_done, False, "Account not connected")
+                    return
+
+                seen = set()
+                start = 0
+                limit = self.FIRST_PAGE_SIZE
+                while token == self._message_load_token and not self._shutdown:
+                    page, total_items = self._query_message_list(session, folder_id, start, limit)
+                    new_messages = [m for m in page if m["item_id"] not in seen]
+                    seen.update(m["item_id"] for m in new_messages)
+                    if new_messages:
+                        notify(on_page, new_messages, total_items)
+
+                    end = start + len(page)
+                    if not new_messages or (end >= total_items if total_items else len(page) < limit):
+                        notify(on_done, True, None)
+                        return
+                    start = max(0, end - self.PAGE_OVERLAP)
+                    limit = self.PAGE_SIZE
+
+            except Exception as e:
+                notify(on_done, False, str(e))
+
+        self.executor.submit(do_load)
+
+    def sync_messages(self, account_id: int, folder_id: str, limit: int = -1,
+                      callback: Optional[Callable] = None) -> bool:
+        """Fetch the newest messages of a folder in background (-1 for all).
+
+        Calls callback(success, error, messages_data, total_items). Returns False
+        without fetching if this folder is already being synced.
+        """
+        key = (account_id, folder_id)
+        if self._sync_in_progress.get(key):
+            return False
+
+        self._sync_in_progress[key] = True
 
         def do_sync():
             try:
                 session = self.pool.get_session(account_id)
                 if not session:
-                    self._sync_in_progress[account_id] = False
-                    self._ui_callback(callback, False, "Account not connected", None)
+                    self._sync_in_progress[key] = False
+                    self._ui_callback(callback, False, "Account not connected", None, 0)
                     return
 
-                # Query messages - only fetch fields needed for list display (47x faster!)
-                query = {
-                    "fields": ["id", "subject", "from", "to", "receiveDate", "isSeen", "hasAttachment", "isFlagged", "isAnswered", "isForwarded"],
-                    "start": 0,
-                    "limit": limit,
-                    "orderBy": [{"columnName": "receiveDate", "direction": "Desc", "caseSensitive": False}]
-                }
-                result = session.call("Mails.get", {
-                    "folderIds": [folder_id],
-                    "query": query
-                })
-
-                messages = result.get("list", [])
-                total_items = result.get("totalItems", 0)
-
-                # Build UI data directly from API response (skip slow DB caching)
-                messages_data = []
-                for msg in messages:
-                    item_id = msg.get("id", "")
-                    if not item_id:
-                        continue
-
-                    # Parse sender
-                    sender = msg.get("from", {})
-                    sender_name = sender.get("name", "")
-                    sender_email = sender.get("address", "")
-
-                    # Parse recipients for sent/drafts folder display
-                    to_list = msg.get("to", [])
-                    if to_list:
-                        # Get first recipient for display
-                        first_to = to_list[0] if isinstance(to_list, list) else {}
-                        to_name = first_to.get("name", "") if isinstance(first_to, dict) else ""
-                        to_email = first_to.get("address", "") if isinstance(first_to, dict) else str(first_to)
-                        to_count = len(to_list) if isinstance(to_list, list) else 1
-                    else:
-                        to_name = ""
-                        to_email = ""
-                        to_count = 0
-
-                    # Check for attachments - Kerio may use different field names
-                    has_attachments = (msg.get("hasAttachment", False) or
-                                      msg.get("hasAttachments", False) or
-                                      bool(msg.get("attachments", [])))
-
-                    messages_data.append({
-                        "item_id": item_id,
-                        "subject": msg.get("subject", ""),
-                        "sender_name": sender_name,
-                        "sender_email": sender_email,
-                        "to_name": to_name,
-                        "to_email": to_email,
-                        "to_count": to_count,
-                        "date_received": msg.get("receiveDate", ""),
-                        "is_read": msg.get("isSeen", False),
-                        "has_attachments": has_attachments,
-                        "is_flagged": msg.get("isFlagged", False),
-                        "is_answered": msg.get("isAnswered", False),
-                        "is_forwarded": msg.get("isForwarded", False)
-                    })
-
-                self._sync_in_progress[account_id] = False
-                self._ui_callback(callback, True, None, messages_data)
+                messages_data, total_items = self._query_message_list(session, folder_id, 0, limit)
+                self._sync_in_progress[key] = False
+                self._ui_callback(callback, True, None, messages_data, total_items)
 
             except Exception as e:
-                self._sync_in_progress[account_id] = False
-                self._ui_callback(callback, False, str(e), None)
+                self._sync_in_progress[key] = False
+                self._ui_callback(callback, False, str(e), None, 0)
 
         self.executor.submit(do_sync)
+        return True
 
     def fetch_message_body(self, account_id: int, item_id: str,
                            callback: Optional[Callable] = None):
@@ -536,11 +595,7 @@ class SyncManager:
 
                 # Format recipients as "Name <email>" strings for reply support
                 def format_recipient(r):
-                    name = r.get('name', '')
-                    addr = r.get('address', '')
-                    if name and addr:
-                        return f"{name} <{addr}>"
-                    return addr or name
+                    return format_address(r.get('name', ''), r.get('address', '')) if r.get('address') else r.get('name', '')
 
                 to_str = ", ".join(format_recipient(r) for r in to_list)
                 cc_str = ", ".join(format_recipient(r) for r in cc_list)
@@ -1499,6 +1554,9 @@ class SyncManager:
                     "note": contact_data.get("notes", "")
                 }
 
+                if contact_data.get("birthday"):
+                    contact["birthDay"] = contact_data["birthday"]
+
                 # Add email addresses (Kerio uses TypeWork, TypeHome, TypeOther)
                 if contact_data.get("email_addresses"):
                     contact["emailAddresses"] = [
@@ -1534,9 +1592,27 @@ class SyncManager:
 
         self.executor.submit(do_create)
 
-    def update_contact(self, account_id: int, contact_id: str, contact_data: dict,
+    # Contact fields and their names in the Kerio API
+    CONTACT_FIELDS = {
+        "common_name": "commonName",
+        "first_name": "firstName",
+        "last_name": "surName",
+        "nickname": "nickName",
+        "title": "titleBefore",
+        "company": "companyName",
+        "job_title": "jobTitle",
+        "department": "department",
+        "website": "webPage",
+        "birthday": "birthDay",
+        "notes": "note",
+    }
+
+    def update_contact(self, account_id: int, contact_id: str, changes: dict,
                        callback: Optional[Callable] = None):
-        """Update an existing contact."""
+        """Update an existing contact.
+
+        Only the fields present in changes are sent, so the rest stay as they are.
+        """
         def do_update():
             try:
                 session = self.pool.get_session(account_id)
@@ -1544,56 +1620,32 @@ class SyncManager:
                     self._ui_callback(callback, False, "Account not connected")
                     return
 
-                # Build contact structure for Kerio API
-                contact = {
-                    "id": contact_id,
-                    "commonName": contact_data.get("common_name", ""),
-                    "firstName": contact_data.get("first_name", ""),
-                    "surName": contact_data.get("last_name", ""),
-                    "nickName": contact_data.get("nickname", ""),
-                    "titleBefore": contact_data.get("title", ""),
-                    "companyName": contact_data.get("company", ""),
-                    "jobTitle": contact_data.get("job_title", ""),
-                    "department": contact_data.get("department", ""),
-                    "webPage": contact_data.get("website", ""),
-                    "note": contact_data.get("notes", "")
-                }
+                contact = {"id": contact_id}
+                for field, kerio_field in self.CONTACT_FIELDS.items():
+                    if field in changes:
+                        contact[kerio_field] = changes[field]
 
-                # Add email addresses (Kerio uses TypeWork, TypeHome, TypeOther)
-                emails = contact_data.get("email_addresses", [])
-                if isinstance(emails, str):
-                    import json
-                    try:
-                        emails = json.loads(emails)
-                    except:
-                        emails = []
-                if emails:
+                if "email_addresses" in changes:
+                    # Keep the types that came from the server
                     contact["emailAddresses"] = [
-                        {"address": e.get("address", ""), "type": "TypeWork"}
-                        for e in emails if isinstance(e, dict) and e.get("address")
+                        {"address": e["address"],
+                         "type": e["type"] if e.get("type", "work") != "work" else "TypeWork"}
+                        for e in changes["email_addresses"] if e.get("address")
                     ]
-
-                # Add phone numbers (just the number, let Kerio handle the type)
-                phones = contact_data.get("phone_numbers", [])
-                if isinstance(phones, str):
-                    import json
-                    try:
-                        phones = json.loads(phones)
-                    except:
-                        phones = []
-                if phones:
+                if "phone_numbers" in changes:
+                    # Without a type, Kerio picks one
                     contact["phoneNumbers"] = [
-                        {"number": p.get("number", "")}
-                        for p in phones if isinstance(p, dict) and p.get("number")
+                        {"number": p["number"], "type": p["type"]}
+                        if p.get("type", "work") != "work" else {"number": p["number"]}
+                        for p in changes["phone_numbers"] if p.get("number")
                     ]
 
-                # Add addresses
-                if contact_data.get("home_address"):
-                    contact["homeAddress"] = contact_data["home_address"]
-                if contact_data.get("work_address"):
-                    contact["businessAddress"] = contact_data["work_address"]
-
-                session.call("Contacts.set", {"contacts": [contact]})
+                result = session.call("Contacts.set", {"contacts": [contact]})
+                errors = result.get("errors", [])
+                if errors:
+                    error_msgs = [clean_error_message(e.get("message", str(e))) for e in errors]
+                    self._ui_callback(callback, False, "; ".join(error_msgs))
+                    return
                 self._ui_callback(callback, True, None)
 
             except Exception as e:
