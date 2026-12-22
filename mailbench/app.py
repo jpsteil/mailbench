@@ -41,7 +41,9 @@ from mailbench.kerio_client import KerioConnectionPool, SyncManager, KerioConfig
 from mailbench.blocklist import BlocklistManager
 from mailbench.calendar_manager import CalendarManager
 from mailbench.contacts_manager import ContactsManager
+from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
+from mailbench.new_mail import NewMailTracker
 from mailbench.html_safety import block_remote_images, sanitize_html
 from mailbench.version import __version__
 from mailbench.views.calendar_view import CalendarView
@@ -49,6 +51,8 @@ from mailbench.views.folder_panel import MESSAGE_MIME_TYPE, FolderPanel
 from mailbench.views.module_switcher import ModuleSwitcher
 from mailbench.views.contacts_panel import ContactsPanel
 from mailbench.views.contact_detail import ContactDetailView
+from mailbench.views.notes_view import NotesView
+from mailbench.views.tasks_view import TasksView
 
 
 def get_icon(theme_names: list, standard_pixmap: QStyle.StandardPixmap = None) -> QIcon:
@@ -1570,16 +1574,23 @@ class MailbenchWindow(QMainWindow):
 
         # Index 2: Calendar view
         self._calendar_view = CalendarView(self.calendar_manager)
-        self._calendar_view.statusMessage.connect(self._on_calendar_status)
+        self._calendar_view.statusMessage.connect(lambda text: self._on_module_status('calendar', text))
         self._content_stack.addWidget(self._calendar_view)
 
-        # Index 3: Placeholder for Tasks/Notes
-        placeholder = QLabel("Coming Soon")
-        placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        placeholder.setStyleSheet("font-size: 18pt; color: gray;")
-        self._content_stack.addWidget(placeholder)
+        # Tasks and notes views
+        self._item_views = {'tasks': TasksView(TaskManager(self.db, self.sync_manager)),
+                            'notes': NotesView(NoteManager(self.db, self.sync_manager))}
+        for module, view in self._item_views.items():
+            view.statusMessage.connect(lambda text, m=module: self._on_module_status(m, text))
+            self._content_stack.addWidget(view)
 
         layout.addWidget(self._content_stack, 1)
+
+        # Number of new messages on the mail icon
+        self._new_mail = NewMailTracker()
+        self._new_mail_account_id: Optional[int] = None
+        self._inbox_ids: dict[int, str] = {}  # account_id -> folder_id
+        self._content_stack.currentChanged.connect(self._on_inbox_visibility_changed)
 
     def _create_mail_view(self) -> QWidget:
         """Create the mail view with folder panel, message list, and preview."""
@@ -1886,14 +1897,15 @@ class MailbenchWindow(QMainWindow):
         elif module == 'calendar':
             self._content_stack.setCurrentIndex(2)
             self._ensure_calendar_loaded()
-        else:
-            # Tasks, Notes - show placeholder
-            self._content_stack.setCurrentIndex(3)
+        elif module in self._item_views:
+            self._content_stack.setCurrentWidget(self._item_views[module])
+            self._ensure_items_loaded(module)
 
         # The mail actions would change messages that aren't visible
-        self._toolbar.setVisible(module != 'calendar')
+        has_mail_actions = module in ('mail', 'contacts')
+        self._toolbar.setVisible(has_mail_actions)
         for shortcut in self._mail_shortcuts:
-            shortcut.setEnabled(module != 'calendar')
+            shortcut.setEnabled(has_mail_actions)
 
     def _ensure_calendar_loaded(self):
         """Load the current account's calendars when they aren't shown yet."""
@@ -1907,9 +1919,20 @@ class MailbenchWindow(QMainWindow):
         else:
             self._calendar_view.refresh()
 
-    def _on_calendar_status(self, text: str):
-        """Show a message from the calendar while it's open."""
-        if self._current_module == 'calendar':
+    def _ensure_items_loaded(self, module: str):
+        """Load the current account's tasks or notes when they aren't shown yet."""
+        view = self._item_views[module]
+        account_id = self._current_account_id or next(iter(self.connected_accounts), None)
+        if account_id not in self.connected_accounts:
+            self._statusbar.showMessage(f"The {module} load once the account is connected")
+        elif view._manager.account_id != account_id or not view._manager.folders:
+            view.load_account(account_id)
+        else:
+            view.refresh()
+
+    def _on_module_status(self, module: str, text: str):
+        """Show a message from a module while it's open."""
+        if self._current_module == module:
             self._statusbar.showMessage(text)
 
     def _ensure_contacts_loaded(self):
@@ -2291,6 +2314,8 @@ class MailbenchWindow(QMainWindow):
             self._statusbar.showMessage(f"Connected to {email}")
             if self._current_module == 'calendar':
                 self._ensure_calendar_loaded()
+            elif self._current_module in self._item_views:
+                self._ensure_items_loaded(self._current_module)
             self._load_folders(account_id)
             self._load_address_book(account_id)
             self._load_signature(account_id)
@@ -2313,6 +2338,11 @@ class MailbenchWindow(QMainWindow):
         if account_id == self.calendar_manager.account_id and self._current_module == 'calendar':
             if any(change.get("itemType") == "itCalendar" for change in changes):
                 self._calendar_view.schedule_refresh()
+        view = self._item_views.get(self._current_module)
+        if view and account_id == view._manager.account_id:
+            item_type = {'tasks': "itTask", 'notes': "itNote"}[self._current_module]
+            if any(change.get("itemType") == item_type for change in changes):
+                view.schedule_refresh()
 
         # Check if any changes are for the current folder
         needs_refresh = False
@@ -2483,6 +2513,7 @@ class MailbenchWindow(QMainWindow):
         self._blocked_move_ids.clear()
         self._current_account_id = account_id
         self._current_folder_id = folder_id
+        self._on_inbox_visibility_changed()
         self._message_model.clear()
         self._messages_by_id.clear()
         self._filter_entry.clear()
@@ -2519,6 +2550,8 @@ class MailbenchWindow(QMainWindow):
         blocked_msgs = []
 
         def on_page(messages_data, total_items):
+            if not self._messages_by_id and not blocked_msgs:  # The newest ones
+                self._on_inbox_messages(account_id, folder_id, messages_data)
             page, blocked = self._split_blocked_messages(messages_data)
             blocked_msgs.extend(blocked)
             if self._message_model.rowCount() == 0 and not self._filter_entry.text():
@@ -3813,6 +3846,55 @@ class MailbenchWindow(QMainWindow):
             self._full_sync_due = True
 
         self._refresh_messages()
+        self._check_inbox()
+
+    # ==================== New Mail Badge ====================
+
+    def _get_inbox_id(self, account_id: int) -> Optional[str]:
+        """Get an account's inbox. Kept, as the folder table is empty during a sync."""
+        if account_id not in self._inbox_ids:
+            for folder in self.db.get_folders(account_id):
+                if folder['folder_type'] == 'inbox':
+                    self._inbox_ids[account_id] = folder['folder_id']
+        return self._inbox_ids.get(account_id)
+
+    def _is_inbox_visible(self) -> bool:
+        return (self._content_stack.currentWidget() is self._mail_widget and
+                self._current_folder_id is not None and
+                self._current_folder_id == self._get_inbox_id(self._current_account_id))
+
+    def _check_inbox(self):
+        """Look for new mail while another folder is open. An open inbox is refreshed already."""
+        account_id = self._current_account_id
+        inbox_id = self._get_inbox_id(account_id)
+        if not inbox_id or inbox_id == self._current_folder_id:
+            return
+
+        def on_synced(success, error=None, messages_data=None, total_items=0):
+            if success and messages_data is not None and (messages_data or not total_items):
+                self._on_inbox_messages(account_id, inbox_id, messages_data)
+
+        self.sync_manager.sync_messages(account_id, inbox_id, limit=self.sync_manager.FIRST_PAGE_SIZE,
+                                        callback=on_synced)
+
+    def _on_inbox_messages(self, account_id: int, folder_id: str, messages: list[dict]):
+        """Count the new ones if these are the newest messages of the current account's inbox."""
+        if account_id != self._current_account_id or folder_id != self._get_inbox_id(account_id):
+            return
+        if account_id != self._new_mail_account_id:
+            self._new_mail_account_id = account_id
+            self._new_mail = NewMailTracker()
+        if self._junk_folder_id:
+            # These go to Junk
+            messages = [m for m in messages if not self.blocklist_manager.is_blocked(m.get('sender_email', ''))[0]]
+        self._new_mail.update(messages, self._is_inbox_visible())
+        self._module_switcher.set_badge('mail', self._new_mail.count)
+
+    def _on_inbox_visibility_changed(self, *_):
+        """Clear the badge once the user looks at the inbox."""
+        if self._is_inbox_visible():
+            self._new_mail.mark_seen()
+            self._module_switcher.set_badge('mail', 0)
 
     def _full_check_mail(self):
         """Check the whole current folder for changes."""
@@ -3847,6 +3929,7 @@ class MailbenchWindow(QMainWindow):
             if not messages_data and total_items:
                 return  # Inconsistent response, don't clear the list
 
+            self._on_inbox_messages(account_id, folder_id, messages_data)
             count = len(messages_data)
             complete = full or (count < self.sync_manager.FIRST_PAGE_SIZE and count >= total_items)
             if complete:

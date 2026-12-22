@@ -1,10 +1,10 @@
 """Module switcher panel for navigating between Mail, Contacts, Calendar, etc."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QToolButton, QButtonGroup, QFrame, QSizePolicy
 )
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QColor, QIcon, QPainter
 
 from mailbench.icons import get_module_icon
 
@@ -22,6 +22,32 @@ class ModuleButton(QToolButton):
         self.setIconSize(self.sizeHint())
         self.setFixedSize(40, 40)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._name = tooltip
+        self._badge = ""
+
+    def set_badge(self, count: int):
+        """Show a number of new items on the icon, or nothing for 0."""
+        self._badge = "99+" if count > 99 else str(count) if count else ""
+        self.setToolTip(f"{self._name} ({count} new)" if count else self._name)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._badge:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = painter.font()
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        width = max(16, painter.fontMetrics().horizontalAdvance(self._badge) + 8)
+        area = QRectF(self.width() - width - 1, 1, width, 16)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#d93025"))
+        painter.drawRoundedRect(area, 8, 8)
+        painter.setPen(QColor("white"))
+        painter.drawText(area, Qt.AlignmentFlag.AlignCenter, self._badge)
 
 
 class ModuleSwitcher(QWidget):
@@ -51,8 +77,8 @@ class ModuleSwitcher(QWidget):
             ('mail', 'Mail', True),
             ('contacts', 'Contacts', True),
             ('calendar', 'Calendar', True),
-            ('tasks', 'Tasks', False),
-            ('notes', 'Notes', False),
+            ('tasks', 'Tasks', True),
+            ('notes', 'Notes', True),
         ]
 
         self._buttons = {}
@@ -109,6 +135,10 @@ class ModuleSwitcher(QWidget):
         if module_id in self._buttons:
             self._buttons[module_id].setChecked(True)
             self._current_module = module_id
+
+    def set_badge(self, module_id: str, count: int):
+        """Show a number of new items on a module's icon, or nothing for 0."""
+        self._buttons[module_id].set_badge(count)
 
     def set_module_enabled(self, module_id: str, enabled: bool):
         """Enable or disable a module button."""

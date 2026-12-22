@@ -390,6 +390,93 @@ class DragTests(WindowTestCase):
         self.assertEqual(self.window._message_model.total_count(), 3)
 
 
+class NewMailTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.account_id = self.window._current_account_id
+        self.window.connected_accounts.add(self.account_id)
+        self.inbox = [self.mail("old", 1), self.mail("older", 0)]
+        self.window.kerio_pool._sessions[self.account_id] = mock.Mock(call=self.call)
+        for folder_id, name in (("in", "INBOX"), ("work", "Work")):
+            self.window.db.save_folder(self.account_id, folder_id, name,
+                                       folder_type="inbox" if folder_id == "in" else "custom")
+        self.button = self.window._module_switcher._buttons["mail"]
+        self.checks = 0
+
+    def mail(self, item_id, minute, seen=False, sender="a@x.com"):
+        return {"id": item_id, "receiveDate": f"20260105T09{minute:02}00+0000", "isSeen": seen,
+                "from": {"address": sender}}
+
+    def call(self, method, params=None):
+        if method != "Mails.get":
+            return {}
+        self.checks += 1
+        found = self.inbox if params["folderIds"] == ["in"] else []
+        return {"list": found[:params["query"]["limit"]], "totalItems": len(found)}
+
+    def open_folder(self, folder_id):
+        self.window._load_messages(self.account_id, folder_id)
+        wait(lambda: not self.window._messages_loading)
+
+    def check(self):
+        self.checks = 0
+        self.window._auto_check_mail()
+        expected = 1 if self.window._current_folder_id == "in" else 2
+        wait(lambda: self.checks == expected)
+        spin(0.05)
+        return self.button._badge
+
+    def test_badge_while_another_module_is_open(self):
+        self.open_folder("in")
+        self.window._module_switcher._buttons["tasks"].click()
+        self.assertEqual(self.check(), "")  # Unread, but not new
+        self.inbox[:0] = [self.mail("new2", 3), self.mail("new1", 2)]
+        self.assertEqual(self.check(), "2")
+        self.assertEqual(self.button.toolTip(), "Mail (2 new)")
+        self.button.grab()
+        self.inbox[0]["isSeen"] = True  # Read in webmail or on a phone
+        self.assertEqual(self.check(), "1")
+
+        self.button.click()
+        self.assertEqual((self.button._badge, self.button.toolTip()), ("", "Mail"))
+        self.window._module_switcher._buttons["tasks"].click()
+        self.assertEqual(self.check(), "")
+
+    def test_badge_stays_until_the_inbox_is_opened(self):
+        self.open_folder("in")
+        self.open_folder("work")
+        self.assertEqual(self.check(), "")
+        self.inbox.insert(0, self.mail("new", 2))
+        self.assertEqual(self.check(), "1")
+        self.window._module_switcher._buttons["tasks"].click()
+        self.button.click()
+        self.assertEqual(self.button._badge, "1")
+        self.open_folder("in")
+        self.assertEqual(self.button._badge, "")
+        self.inbox.insert(0, self.mail("newer", 3))
+        self.assertEqual(self.check(), "")  # In plain sight
+
+    def test_not_counted_as_new(self):
+        self.inbox = [self.mail(f"m{i}", 50 - i // 3) for i in range(120)]
+        self.open_folder("in")
+        self.window._module_switcher._buttons["tasks"].click()
+        # Older messages move into the checked page, and blocked ones go to Junk
+        del self.inbox[:15]
+        self.assertEqual(self.check(), "")
+        self.window._junk_folder_id = "junk"
+        self.inbox.insert(0, self.mail("spam", 55, sender="spam@bad.com"))
+        with mock.patch.object(self.window.blocklist_manager, "is_blocked",
+                               lambda sender: (sender == "spam@bad.com", "email")):
+            self.assertEqual(self.check(), "")
+
+    def test_first_mail_in_an_empty_inbox(self):
+        self.inbox = []
+        self.open_folder("work")
+        self.assertEqual(self.check(), "")
+        self.inbox = [self.mail(str(i), 1) for i in range(100)]
+        self.assertEqual(self.check(), "99+")
+
+
 class ContactTests(WindowTestCase):
     CONTACT = {"item_id": "c1", "common_name": "Ann Doe", "first_name": "Ann", "last_name": "Doe",
                "nickname": "Annie", "title": "Dr", "company": "X", "notes": "important",

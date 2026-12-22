@@ -11,6 +11,8 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Attachments** - View, download, and attach files
 - **Address book integration** - Autocomplete from Kerio contacts and cached addresses
 - **Calendar** - Month, week, day and agenda views with repeating events and guests
+- **Tasks** - Due dates, priorities, progress and reminders
+- **Notes** - Colored notes with search
 - **Local caching** - SQLite database for offline message access
 - **Drag and drop** - Move messages between folders
 - **Block sender/domain** - Drag messages to block folders

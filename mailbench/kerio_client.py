@@ -334,6 +334,9 @@ class SyncManager:
 
                 # Save folders to DB
                 for folder in folders:
+                    # These have their own modules, and can't hold messages
+                    if folder.get("type") in ("FContact", "FCalendar", "FTask", "FNote"):
+                        continue
                     folder_type = self._get_folder_type(folder)
                     self.db.save_folder(
                         account_id=account_id,
@@ -1456,6 +1459,10 @@ class SyncManager:
 
     def fetch_calendars(self, account_id: int, callback: Callable):
         """Fetch the user's calendars, and the shared and public ones they subscribed to."""
+        self.fetch_item_folders(account_id, "FCalendar", callback)
+
+    def fetch_item_folders(self, account_id: int, folder_type: str, callback: Callable):
+        """Fetch the user's folders of a type, and the shared and public ones they subscribed to."""
         def work(session):
             folders = list(session.call("Folders.get").get("list", []))
             # Not every server has shared folders, so those may fail
@@ -1464,24 +1471,26 @@ class SyncManager:
                     subscribed = set(mailbox.get("subscribedFolderIds") or [])
                     folders += [f for f in mailbox.get("folders") or [] if f.get("id") in subscribed]
             except Exception as e:
-                print(f"Shared calendars not loaded: {e}")
+                print(f"Shared folders not loaded: {e}")
 
-            calendars = {}
+            found = {}
             for folder in folders:
-                if folder.get("type") != "FCalendar" or folder.get("access") == "FAccessListingOnly":
+                if folder.get("type") != folder_type or folder.get("access") == "FAccessListingOnly":
                     continue
                 own = folder.get("placeType", "FPlaceMailbox") == "FPlaceMailbox"
                 name = folder.get("name", "")
                 if not own and folder.get("ownerName"):
                     name = f"{folder['ownerName']} – {name}"
-                calendars.setdefault(folder.get("id", ""), {
+                found.setdefault(folder.get("id", ""), {
                     "folder_id": folder.get("id", ""),
                     "name": name,
                     "color": folder.get("color", ""),
                     "is_default": own and folder.get("subType") == "FSubDefault",
                     "read_only": folder.get("access") == "FAccessReadOnly",
+                    "is_own": own,
+                    "parent_id": folder.get("parentId", ""),
                 })
-            return sorted(calendars.values(), key=lambda c: not c["is_default"])
+            return sorted(found.values(), key=lambda f: not f["is_default"])
 
         self._run_call(account_id, callback, work, has_result=True)
 
@@ -1603,6 +1612,65 @@ class SyncManager:
         """Answer an invitation. The server tells the organizer."""
         self._run_call(account_id, callback, lambda session: session.call(
             "Occurrences.setPartStatus", {"id": event_id, "response": {"status": status, "message": ""}}))
+
+    # ==================== Tasks and Notes API ====================
+
+    def create_item_folder(self, account_id: int, name: str, folder_type: str, parent_id: str,
+                           callback: Callable):
+        """Create a folder for tasks or notes."""
+        folder = {"name": name, "type": folder_type}
+        if parent_id:
+            folder["parentId"] = parent_id
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Folders.create", {"folders": [folder]})))
+
+    def rename_item_folder(self, account_id: int, folder_id: str, name: str, callback: Callable):
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Folders.set", {"folders": [{"id": folder_id, "name": name}]})))
+
+    def delete_item_folder(self, account_id: int, folder_id: str, callback: Callable):
+        """Delete a folder of tasks or notes with its items, but not its subfolders."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call("Folders.removeByType", {"ids": [folder_id]})))
+
+    # interface is "Tasks" or "Notes", which have the same methods
+
+    def fetch_items(self, account_id: int, interface: str, folder_ids: List[str], callback: Callable):
+        """Fetch all items of some folders."""
+        def work(session):
+            items = []
+            while True:
+                result = session.call(f"{interface}.get", {
+                    "folderIds": folder_ids, "query": {"start": len(items), "limit": 500}})
+                page = result.get("list", [])
+                items += page
+                if not page or len(items) >= result.get("totalItems", 0):
+                    return items
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def fetch_item(self, account_id: int, interface: str, item_id: str, callback: Callable):
+        """Fetch one item with all its details."""
+        def work(session):
+            result = self._check_errors(session.call(f"{interface}.getById", {"ids": [item_id]}))
+            if not result.get("result"):
+                raise KerioError("It no longer exists")
+            return result["result"][0]
+
+        self._run_call(account_id, callback, work, has_result=True)
+
+    def create_item(self, account_id: int, interface: str, item: dict, callback: Callable):
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call(f"{interface}.create", {interface.lower(): [item]})))
+
+    def update_item(self, account_id: int, interface: str, item: dict, callback: Callable):
+        """Update the given fields of an item."""
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call(f"{interface}.set", {interface.lower(): [item]})))
+
+    def delete_item(self, account_id: int, interface: str, item_id: str, callback: Callable):
+        self._run_call(account_id, callback, lambda session: self._check_errors(
+            session.call(f"{interface}.remove", {"ids": [item_id]})))
 
     # ==================== Contacts API ====================
 
