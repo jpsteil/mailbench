@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QAction, QColor, QFontMetrics, QPainter, QPalette
+from PySide6.QtGui import QAction, QColor, QFontMetrics, QKeySequence, QPainter, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QScrollArea, QSizePolicy, QStyle,
     QStyledItemDelegate, QToolButton, QTreeView, QVBoxLayout, QWidget
@@ -32,6 +32,22 @@ def icon_button(action: QAction) -> QToolButton:
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.setAccessibleName(action.text())
     return button
+
+
+def labeled_button(action: QAction) -> QToolButton:
+    """Create a button with the icon and text of an action."""
+    button = icon_button(action)
+    button.setProperty("labeled", True)
+    button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+    return button
+
+
+def add_key(widget: QWidget, key: str, handler: Callable) -> QShortcut:
+    """Run a handler when a key is pressed in a widget or something inside it."""
+    shortcut = QShortcut(QKeySequence(key), widget)
+    shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+    shortcut.activated.connect(lambda: handler())
+    return shortcut
 
 
 def update_web_view(view):
@@ -365,8 +381,44 @@ class AttachmentArea(QWidget):
         self.setVisible(bool(cards))
 
 
+class ButtonRow(QWidget):
+    """Labeled buttons for actions, or only their icons where the text doesn't fit. The last one is set apart."""
+
+    def __init__(self, actions: list[QAction], parent=None):
+        super().__init__(parent)
+        self._buttons = [labeled_button(action) for action in actions]
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(6)
+        for button in self._buttons:
+            if button is self._buttons[-1]:
+                self._layout.addSpacing(16)
+            self._layout.addWidget(button)
+        self._layout.addStretch(1)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def _fit(self):
+        for style in (Qt.ToolButtonStyle.ToolButtonTextBesideIcon, Qt.ToolButtonStyle.ToolButtonIconOnly):
+            for button in self._buttons:
+                button.setToolButtonStyle(style)
+            if self._layout.sizeHint().width() <= self.width():
+                break
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._fit()
+
+
 class MessageHeader(QWidget):
-    """The subject, sender, recipients and actions above an email."""
+    """The actions, subject, sender and recipients above an email. The last action is to delete it."""
 
     def __init__(self, actions: list[QAction], parent=None):
         super().__init__(parent)
@@ -374,17 +426,16 @@ class MessageHeader(QWidget):
         layout.setContentsMargins(0, 0, 0, 4)
         layout.setSpacing(10)
 
-        top = QHBoxLayout()
-        top.setSpacing(2)
+        # Near the message list, and always in the same place
+        self.buttons = ButtonRow(actions)
+        layout.addWidget(self.buttons)
+
         self.subject = QLabel()
         self.subject.setTextFormat(Qt.TextFormat.PlainText)
         self.subject.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.subject.setStyleSheet("font-size: 15pt; font-weight: 600;")
         self.subject.setWordWrap(True)
-        top.addWidget(self.subject, 1)
-        for action in actions:
-            top.addWidget(icon_button(action), 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(top)
+        layout.addWidget(self.subject)
 
         person = QHBoxLayout()
         person.setSpacing(10)

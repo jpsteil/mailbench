@@ -143,9 +143,11 @@ def stylesheet() -> str:
         QToolButton[flat="true"] {{
             background: transparent; color: {MUTED}; border: 1px solid transparent; border-radius: 6px; padding: 5px;
         }}
+        QToolButton[labeled="true"] {{ color: {TEXT}; border-color: {BORDER}; padding: 4px 5px; }}
         QToolButton[flat="true"]:hover {{ background: {HOVER}; }}
         QToolButton[flat="true"]:pressed {{ background: {LINE}; }}
         QToolButton[flat="true"]:focus {{ border-color: {BORDER}; }}
+        QToolButton[labeled="true"]:focus {{ border-color: {ACCENT}; }}
 
         #imagesBanner {{ background: {BANNER}; border-radius: 6px; }}
         #imagesBanner QLabel {{ color: {BANNER_TEXT}; }}

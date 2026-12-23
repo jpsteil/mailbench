@@ -56,7 +56,7 @@ from mailbench.views.contact_detail import ContactDetailView
 from mailbench.views.notes_view import NotesView
 from mailbench.views.tasks_view import TasksView
 from mailbench.views.widgets import (
-    ImagesBanner, MessageHeader, create_attachment_card, icon_button, parse_kerio_date, style_search,
+    ImagesBanner, MessageHeader, add_key, create_attachment_card, icon_button, parse_kerio_date, style_search,
     update_web_view
 )
 
@@ -999,10 +999,15 @@ class MessageWindow(QMainWindow):
             self.body_text.setFont(QFont("Sans Serif", 12))
         self._show_body()
         layout.addWidget(self.body_text, 1)  # stretch factor = 1
-        self.body_text.setFocus()  # For scrolling with the keyboard
+
+        # Not while writing, which happens in another widget of the stack
+        for key, action in zip(("R", "A", "F", "Delete"), actions):
+            action.setToolTip(f"{action.text()} ({key})")
+            add_key(self._message_widget, key, action.trigger)
 
         # Add message widget to stack
         self._stack.addWidget(self._message_widget)
+        self.body_text.setFocus()  # For scrolling with the keyboard. Only works once it is in the window.
 
     def _show_body(self):
         """Show the body, with a bar above it if images were blocked."""
@@ -1293,6 +1298,11 @@ class MailbenchWindow(QMainWindow):
         forward_shortcut.activated.connect(self._forward)
         self._mail_shortcuts.append(forward_shortcut)
 
+        # Single keys only work in the message list and the open message, never while typing
+        for widget in (self._message_list, self._preview_widget):
+            for key, handler in (("R", self._reply), ("A", self._reply_all), ("F", self._forward)):
+                self._mail_shortcuts.append(add_key(widget, key, handler))
+
         # Escape to clear filter
         escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         escape_shortcut.activated.connect(self._clear_filter)
@@ -1374,9 +1384,9 @@ class MailbenchWindow(QMainWindow):
             return action
 
         self._refresh_action = create("refresh", "Refresh", "Check for new mail (F5)", self._check_mail)
-        self._reply_action = create("reply", "Reply", "Reply to sender (Ctrl+R)", self._reply)
-        self._reply_all_action = create("reply_all", "Reply All", "Reply to all (Ctrl+Shift+R)", self._reply_all)
-        self._forward_action = create("forward", "Forward", "Forward message (Ctrl+Shift+F)", self._forward)
+        self._reply_action = create("reply", "Reply", "Reply to sender (R or Ctrl+R)", self._reply)
+        self._reply_all_action = create("reply_all", "Reply All", "Reply to all (A or Ctrl+Shift+R)", self._reply_all)
+        self._forward_action = create("forward", "Forward", "Forward message (F or Ctrl+Shift+F)", self._forward)
         self._delete_action = create("delete", "Delete", "Delete selected messages (Delete)", self._delete_messages)
 
         # Initially disable message actions (no message selected)

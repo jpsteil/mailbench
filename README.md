@@ -64,9 +64,9 @@ The status bar displays a permanent zoom indicator showing the current preview z
 | Shortcut | Action |
 |----------|--------|
 | Ctrl+N | New message |
-| Ctrl+R | Reply |
-| Ctrl+Shift+R | Reply All |
-| Ctrl+F | Forward |
+| R or Ctrl+R | Reply |
+| A or Ctrl+Shift+R | Reply All |
+| F or Ctrl+Shift+F | Forward |
 | Ctrl+Scroll | Zoom preview |
 | Ctrl++ or Ctrl+= | Zoom in |
 | Ctrl+- | Zoom out |

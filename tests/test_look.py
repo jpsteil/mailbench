@@ -466,6 +466,76 @@ class MailViewTests(WindowTestCase):
             QTest.keyClick(self.window, Qt.Key.Key_Delete)
             delete.assert_not_called()
 
+    def test_buttons_fit(self):
+        self.window._on_message_clicked(self.model.index(0))
+        row = self.window._preview_header.buttons
+        for width, style in ((700, Qt.ToolButtonStyle.ToolButtonTextBesideIcon),
+                             (200, Qt.ToolButtonStyle.ToolButtonIconOnly),
+                             (700, Qt.ToolButtonStyle.ToolButtonTextBesideIcon)):
+            row.resize(width, row.height())
+            self.assertEqual({button.toolButtonStyle() for button in row._buttons}, {style})
+
+    def test_single_keys(self):
+        window = self.window
+        window._on_message_clicked(self.model.index(0))
+        window._on_body_fetched("A", True, {"item_id": "A", "body": "Hi", "to": "", "cc": ""})
+        window.activateWindow()
+        with mock.patch.object(window, "_show_compose") as show:
+            for widget in (self.list, window._preview_body):
+                widget.setFocus()
+                spin(0.1)
+                show.reset_mock()
+                for key in (Qt.Key.Key_R, Qt.Key.Key_A, Qt.Key.Key_F):
+                    QTest.keyClick(QApplication.focusWidget(), key)
+                self.assertEqual([sorted(call.kwargs) for call in show.call_args_list],
+                                 [["reply_to"], ["reply_to"], ["forward"]])
+                self.assertEqual([call.kwargs["reply_to"]["reply_all"] for call in show.call_args_list[:2]], [False, True])
+
+    def test_keys_are_only_typed_in_text_fields(self):
+        window = self.window
+        window._on_message_clicked(self.model.index(0))
+        window._on_body_fetched("A", True, {"item_id": "A", "body": "Hi", "to": "", "cc": ""})
+        self.list.selectAll()
+        window._show_compose()
+        widget = window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        window.activateWindow()
+        with mock.patch.object(window, "_show_compose") as show, \
+                mock.patch.object(app_module.QMessageBox, "question") as question, \
+                mock.patch.object(window.sync_manager, "delete_message") as delete:
+            for field in (window._filter_entry, widget.subject_edit, widget.to_edit, widget.body_edit):
+                field.setFocus()
+                spin(0.2)
+                target = QApplication.focusWidget()
+                for key in "raf":
+                    QTest.keyClick(target, key)
+                    spin(0.05)
+                QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Delete)
+                spin(0.1)
+            show.assert_not_called()
+            question.assert_not_called()
+            delete.assert_not_called()
+        self.assertEqual(widget.subject_edit.text(), "raf")
+        self.assertIn("raf", widget.body_edit._run_js_sync('document.getElementById("editor").textContent'))
+        widget._closing = True
+
+    def test_keys_in_message_window(self):
+        window = self.open_with_image()
+        window.activateWindow()
+        spin(0.2)
+        focused = QApplication.focusWidget()
+        self.assertTrue(focused is window.body_text or window.body_text.isAncestorOf(focused))
+        with mock.patch.object(window, "_show_compose") as show, \
+                mock.patch.object(self.window.sync_manager, "delete_message") as delete:
+            for key in (Qt.Key.Key_R, Qt.Key.Key_A, Qt.Key.Key_F):
+                QTest.keyClick(QApplication.focusWidget(), key)
+            self.assertEqual([sorted(call.kwargs) for call in show.call_args_list],
+                             [["reply_to"], ["reply_to"], ["forward"]])
+            delete.assert_not_called()
+            QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Delete)
+            self.assertEqual(delete.call_args.args[1], "A")
+        self.assertFalse(window.isVisible())
+
     def test_dark_mode(self):
         self.addCleanup(theme.set_dark, False)
         window = self.window
