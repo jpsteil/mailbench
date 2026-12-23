@@ -297,7 +297,11 @@ class RecipientList(QScrollArea):
 
     def _fit(self):
         height = max(0, self.label.heightForWidth(self.width()))  # -1 without text
-        self.setFixedHeight(min(height, self.label.fontMetrics().lineSpacing() * self.MAX_LINES))
+        limit = self.label.fontMetrics().lineSpacing() * self.MAX_LINES
+        # Otherwise a scroll bar can take room from the text, which then needs one more line
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height > limit
+                                        else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFixedHeight(min(height, limit))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

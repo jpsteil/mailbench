@@ -75,7 +75,7 @@ class CalendarView(QWidget):
 
         side = theme.make_panel(QWidget(), "sidePanel")
         side.setFixedWidth(260)
-        side_layout = QVBoxLayout(side)
+        side_layout = self.side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(10, 10, 10, 10)
         self._new_btn = theme.make_primary(QPushButton("+ New Event"))
         self._new_btn.clicked.connect(self.new_event)

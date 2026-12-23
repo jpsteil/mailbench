@@ -1185,6 +1185,8 @@ class MailbenchWindow(QMainWindow):
     # Signal for thread-safe callback execution
     _invoke_callback = Signal(object)
 
+    WIDE_WINDOW = 1600  # From this width, the module icons have their own strip
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"Mailbench v{__version__}")
@@ -1446,7 +1448,7 @@ class MailbenchWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Module switcher (leftmost, 48px wide)
+        # Module switcher, leftmost or under the side panel of the module
         self._module_switcher = ModuleSwitcher()
         self._module_switcher.moduleSelected.connect(self._on_module_selected)
         layout.addWidget(self._module_switcher)
@@ -1475,6 +1477,10 @@ class MailbenchWindow(QMainWindow):
             self._content_stack.addWidget(view)
 
         layout.addWidget(self._content_stack, 1)
+        self._side_layouts = {
+            'mail': self._folder_layout, 'contacts': self._contacts_panel.side_layout,
+            'calendar': self._calendar_view.side_layout,
+            **{module: view.side_layout for module, view in self._item_views.items()}}
 
         # Number of unread messages on the mail icon
         self._unread_check = 0  # Number of the latest check, whose result counts
@@ -1493,7 +1499,7 @@ class MailbenchWindow(QMainWindow):
 
         # Left pane - Folder panel
         folder_widget = theme.make_panel(QWidget(), "sidePanel")
-        folder_layout = QVBoxLayout(folder_widget)
+        folder_layout = self._folder_layout = QVBoxLayout(folder_widget)
         folder_layout.setContentsMargins(6, 10, 0, 6)
         folder_layout.setSpacing(8)
 
@@ -1555,6 +1561,10 @@ class MailbenchWindow(QMainWindow):
 
         # Message list
         self._message_model = MessageListModel()
+        self._new_ids: set[str] = set()  # Unread messages that arrived while the folder was open
+        self._new_text = ""  # How the status bar tells about them
+        self._message_model.dataChanged.connect(self._update_new_text)
+        self._message_model.rowsRemoved.connect(self._update_new_text)
         self._headings_day = date.today()
         self._message_delegate = MessageDelegate(font_size=self.font_size)
         self._message_delegate.flagClicked.connect(self._on_flag_clicked)
@@ -1711,9 +1721,32 @@ class MailbenchWindow(QMainWindow):
             self._content_stack.setCurrentWidget(self._item_views[module])
             self._ensure_items_loaded(module)
 
+        self._place_module_switcher()
+
         # The mail actions would change messages that aren't visible
         for shortcut in self._mail_shortcuts:
             shortcut.setEnabled(module == 'mail')
+
+    def _place_module_switcher(self):
+        """Put the module icons under the side panel when the window is narrow, to leave more room for the content."""
+        narrow = self.width() < self.WIDE_WINDOW
+        target = self._side_layouts[self._current_module] if narrow else self.centralWidget().layout()
+        if target.indexOf(self._module_switcher) >= 0:
+            return
+        focused = QApplication.focusWidget()
+        had_focus = focused and self._module_switcher.isAncestorOf(focused)
+        self._module_switcher.set_horizontal(narrow)
+        if narrow:
+            target.addWidget(self._module_switcher)
+        else:
+            target.insertWidget(0, self._module_switcher)
+        if had_focus:
+            focused.setFocus()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, '_side_layouts'):
+            self._place_module_switcher()
 
     def _ensure_calendar_loaded(self):
         """Load the current account's calendars when they aren't shown yet."""
@@ -2312,6 +2345,7 @@ class MailbenchWindow(QMainWindow):
         self._current_account_id = account_id
         self._current_folder_id = folder_id
         self._update_unread_badge()
+        self._new_ids.clear()
         self._message_model.clear()
         self._messages_by_id.clear()
         self._filter_entry.clear()
@@ -2402,6 +2436,25 @@ class MailbenchWindow(QMainWindow):
         if blocked:
             text += f" ({blocked:,} blocked)"
         self._statusbar.showMessage(text)
+
+    def _update_new_text(self, *_, announce: bool = False) -> bool:
+        """Keep the number of new messages in the status bar right, as they are read or removed, here or elsewhere.
+
+        Returns whether it's shown. Other texts are only replaced to announce new messages.
+        """
+        messages = map(self._message_model.get_message, self._new_ids)
+        self._new_ids = {msg.item_id for msg in messages if msg and not msg.is_read}
+        shown = bool(self._new_text) and self._statusbar.currentMessage() == self._new_text
+        count = len(self._new_ids)
+        if not count:
+            self._new_text = ""
+            if shown:
+                self._show_message_count()
+            return False
+        if shown or announce:
+            self._new_text = f"{count} new message{'s' if count > 1 else ''}"
+            self._statusbar.showMessage(self._new_text)
+        return shown or announce
 
     def _clear_filter(self):
         """Clear the filter."""
@@ -3527,8 +3580,9 @@ class MailbenchWindow(QMainWindow):
 
             # Suppress auto-read during background sync
             self._suppress_auto_read = True
+            new_ids = {msg['item_id'] for msg in messages if not self._message_model.get_message(msg['item_id'])}
             try:
-                added, removed_ids = self._message_model.sync_incrementally(messages, complete)
+                _, removed_ids = self._message_model.sync_incrementally(messages, complete)
 
                 if complete:
                     self._messages_by_id.clear()
@@ -3549,9 +3603,8 @@ class MailbenchWindow(QMainWindow):
                             self._message_list.setCurrentIndex(self._message_model.index(row, 0))
                             break
 
-                if added > 0:
-                    self._statusbar.showMessage(f"{added} new message(s)")
-                elif announce or recovered:
+                self._new_ids |= new_ids
+                if not self._update_new_text(announce=bool(new_ids)) and (announce or recovered):
                     self._show_message_count()
             finally:
                 self._suppress_auto_read = False

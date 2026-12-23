@@ -2,10 +2,11 @@
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QToolButton, QButtonGroup, QFrame, QSizePolicy
+    QWidget, QBoxLayout, QToolButton, QButtonGroup, QFrame, QSizePolicy
 )
 from PySide6.QtGui import QColor, QPainter
 
+from mailbench import theme
 from mailbench.icons import set_icon
 
 
@@ -21,7 +22,6 @@ class ModuleButton(QToolButton):
         self.setCheckable(True)
         self.setAutoRaise(True)
         self.setIconSize(QSize(22, 22))
-        self.setFixedSize(40, 40)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._name = tooltip
         self._badge = ""
@@ -52,7 +52,7 @@ class ModuleButton(QToolButton):
 
 
 class ModuleSwitcher(QWidget):
-    """Vertical panel with module icons for navigation."""
+    """Icons of the modules for navigation, below each other or as a row."""
 
     moduleSelected = Signal(str)  # Emits: 'mail', 'calendar', 'contacts', 'tasks', 'notes'
 
@@ -62,12 +62,7 @@ class ModuleSwitcher(QWidget):
         self._setup_ui()
 
     def _setup_ui(self):
-        self.setFixedWidth(48)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 8, 4, 8)
-        layout.setSpacing(4)
+        layout = QBoxLayout(QBoxLayout.Direction.TopToBottom, self)
 
         # Create button group for exclusive selection
         self._button_group = QButtonGroup(self)
@@ -93,13 +88,34 @@ class ModuleSwitcher(QWidget):
             self._buttons[module_id] = btn
             layout.addWidget(btn)
 
-        # Add stretch to push buttons to top
         layout.addStretch()
+        self.set_horizontal(False)
 
         # Set initial selection
         self._buttons['mail'].setChecked(True)
 
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+
+    def set_horizontal(self, horizontal: bool):
+        """Show the icons as a row that fits under a side panel, instead of a strip."""
+        layout = self.layout()
+        policy = QSizePolicy.Policy
+        if horizontal:
+            layout.setDirection(QBoxLayout.Direction.LeftToRight)
+            layout.setContentsMargins(0, 6, 0, 0)
+            layout.setSpacing(2)
+            self.setSizePolicy(policy.Expanding, policy.Fixed)
+        else:
+            layout.setDirection(QBoxLayout.Direction.TopToBottom)
+            layout.setContentsMargins(4, 8, 4, 8)
+            layout.setSpacing(4)
+            self.setSizePolicy(policy.Fixed, policy.Expanding)
+        layout.setStretch(layout.count() - 1, 0 if horizontal else 1)  # Keeps the strip at the top
+        for button in self._buttons.values():
+            button.setMinimumSize(30 if horizontal else 40, 40)
+            button.setMaximumSize(60 if horizontal else 40, 40)
+            button.setSizePolicy(policy.Expanding if horizontal else policy.Fixed, policy.Fixed)
+        theme.set_property(self, "horizontal", horizontal)
 
     def _on_button_clicked(self, module_id: str):
         if module_id != self._current_module:

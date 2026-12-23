@@ -569,6 +569,29 @@ class MailViewTests(WindowTestCase):
             QTest.keyClick(self.window, Qt.Key.Key_Delete)
             delete.assert_not_called()
 
+    def test_module_icons_make_room(self):
+        window, switcher = self.window, self.window._module_switcher
+        strip = window.centralWidget().layout()
+        window.resize(1300, 700)
+        spin(0.1)
+        for module in ("mail", "calendar", "contacts", "tasks", "notes", "mail"):
+            switcher._buttons[module].click()
+            spin(0.05)
+            layout = window._side_layouts[module]
+            self.assertEqual(layout.indexOf(switcher), layout.count() - 1, module)
+            self.assertTrue(switcher.isVisible())
+            side = layout.parentWidget()
+            for button in switcher._buttons.values():
+                area = button.rect().translated(button.mapTo(side, QPoint()))
+                self.assertTrue(side.rect().contains(area), (module, area))
+            self.assertEqual(window._content_stack.x(), 0)
+        window.resize(1700, 700)
+        spin(0.1)
+        self.assertEqual(strip.indexOf(switcher), 0)
+        self.assertTrue(switcher.isVisible())
+        self.assertGreater(window._content_stack.x(), 40)
+        self.assertGreater(switcher._buttons["notes"].y(), switcher._buttons["mail"].y())
+
     def test_buttons_fit(self):
         self.window._on_message_clicked(self.model.index(0))
         row = self.window._preview_header.buttons

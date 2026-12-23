@@ -128,6 +128,7 @@ def stylesheet() -> str:
         QLabel[role="warning"] {{ color: {WARNING}; }}
 
         ModuleSwitcher {{ background: {PANEL}; border-right: 1px solid {LINE}; }}
+        ModuleSwitcher[horizontal="true"] {{ border-right: none; border-top: 1px solid {LINE}; }}
         ModuleButton {{ border: 1px solid transparent; border-radius: 8px; padding: 6px; }}
         ModuleButton:focus {{ border-color: {BORDER}; }}
         ModuleButton:hover {{ background: {LINE}; }}

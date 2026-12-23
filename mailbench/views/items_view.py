@@ -143,7 +143,7 @@ class ItemsView(QWidget):
         layout.setSpacing(0)
         side = theme.make_panel(QWidget(), "sidePanel")
         side.setFixedWidth(250)
-        side_layout = QVBoxLayout(side)
+        side_layout = self.side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(10, 10, 10, 10)
         self._new_btn = theme.make_primary(QPushButton(f"+ New {self.NOUN.capitalize()}"))
         self._new_btn.clicked.connect(self.new_item)

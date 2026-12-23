@@ -45,7 +45,7 @@ class ContactsPanel(QWidget):
         # Left pane - Folder tree
         side = theme.make_panel(QWidget(), "sidePanel")
         side.setFixedWidth(230)
-        side_layout = QVBoxLayout(side)
+        side_layout = self.side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(6, 10, 0, 6)
         side_layout.setSpacing(8)
         new_btn = theme.make_primary(QPushButton("+ New Contact"))

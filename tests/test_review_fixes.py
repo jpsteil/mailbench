@@ -451,6 +451,38 @@ class UnreadBadgeTests(WindowTestCase):
         self.assertEqual(self.button.toolTip(), "Mail (2 unread)")
         self.button.grab()
 
+    def test_new_message_text_follows_reading(self):
+        status = self.window.statusBar()
+        self.open_folder("in")
+        wait(lambda: not self.window._messages_loading)
+        self.window._full_check_mail()
+        spin(0.3)
+        for number in ("1", "2", "3"):
+            self.inbox.insert(0, self.mail(f"new{number}"))
+        self.window._auto_check_mail()
+        wait(lambda: status.currentMessage() == "3 new messages")
+        # Read here
+        self.window._pending_read_item_id = "new1"
+        self.window._mark_current_as_read()
+        self.assertEqual(status.currentMessage(), "2 new messages")
+        # Read in another program
+        next(m for m in self.inbox if m["id"] == "new2")["isSeen"] = True
+        self.window._auto_check_mail()
+        wait(lambda: status.currentMessage() == "1 new message")
+        # Other texts stay
+        status.showMessage("Saved: a.pdf")
+        next(m for m in self.inbox if m["id"] == "new3")["isSeen"] = True
+        self.window._auto_check_mail()
+        wait(lambda: not self.window._new_ids)
+        self.assertEqual(status.currentMessage(), "Saved: a.pdf")
+        # Deleted
+        self.inbox.insert(0, self.mail("new4"))
+        self.window._auto_check_mail()
+        wait(lambda: status.currentMessage() == "1 new message")
+        self.inbox.pop(0)
+        self.window._full_check_mail()
+        wait(lambda: status.currentMessage().endswith(" messages"))
+
     def test_reading_updates_it(self):
         self.open_folder("in")
         self.expect("1")
