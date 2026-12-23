@@ -7,6 +7,8 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Multi-account support** - Connect to multiple Kerio Connect servers
 - **3-pane layout** - Folders, message list, and preview pane
 - **Compose, Reply, Forward** - Full email composition with HTML support
+- **Drafts** - Saved to the server while writing; double-click one in Drafts to continue
+- **Desktop popups** - For new mail in the inbox or all folders (off until turned on in Settings)
 - **WebEngine-based editor** - Rich HTML compose with inline image support
 - **Attachments** - View, download, and attach files
 - **Address book integration** - Autocomplete from Kerio contacts and cached addresses
@@ -25,7 +27,7 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Remote image blocking** - Prevents email tracking pixels
 - **External link warnings** - Shows domain before opening links
 - **Phishing detection** - Warns about homograph/lookalike domains
-- **Dangerous attachment warnings** - Alerts for executable files
+- **Dangerous attachment warnings** - Alerts for executable files and web pages
 - **HTML sanitization** - XSS protection for message display
 - **Secure credential storage** - Uses system keyring for passwords
 
@@ -58,6 +60,8 @@ mailbench
 On first run, go to **Accounts > Add Account** to configure your Kerio Connect server.
 
 The status bar displays a permanent zoom indicator showing the current preview zoom level.
+
+If something goes wrong, **Help > Show Log File** has the details. It never contains passwords or email texts.
 
 ## Keyboard Shortcuts
 

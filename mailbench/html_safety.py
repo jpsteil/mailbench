@@ -1,6 +1,23 @@
 """Cleaning of HTML from received emails before it is displayed or quoted."""
 
+import html as html_module
 import re
+
+_MAX_PASSES = 20
+
+
+def with_content_policy(html: str, allow_images: bool) -> str:
+    """Tell the browser engine what an email may load: only images, and remote ones only if allowed.
+
+    Security: unlike block_remote_images(), this can't be avoided by unusual HTML.
+    """
+    sources = "data: https: http:" if allow_images else "data:"
+    policy = ('<meta http-equiv="Content-Security-Policy" '
+              f'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src {sources}">')
+    # Before everything it applies to, but after the doctype, which changes the layout
+    start = re.match(r'\s*<!doctype[^>]*>', html, re.IGNORECASE)
+    end = start.end() if start else 0
+    return html[:end] + policy + html[end:]
 
 
 def block_remote_images(html: str) -> str:
@@ -51,8 +68,15 @@ def sanitize_html(html: str) -> str:
     - javascript: and data: URLs
     - style tags (can contain CSS expressions)
     """
-    if not html:
-        return html
+    for _ in range(_MAX_PASSES if html else 0):
+        cleaned = _sanitize_once(html)
+        if cleaned == html:
+            return html
+        html = cleaned  # Removing something can put a new tag together, like <scr<script></script>ipt>
+    return html_module.escape(html) if html else html
+
+
+def _sanitize_once(html: str) -> str:
 
     # Remove dangerous tags completely (including contents for script/style)
     # Tags whose content should be removed entirely

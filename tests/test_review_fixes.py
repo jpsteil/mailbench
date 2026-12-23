@@ -32,6 +32,7 @@ from mailbench.views.widgets import COUNT_ROLE
 
 qapp = QApplication.instance() or QApplication([])
 YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+CANCEL, DISCARD = QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Discard
 
 
 def wait(condition, timeout=10):
@@ -234,7 +235,7 @@ class ComposeTests(WindowTestCase):
         draft = self.window._compose_widget
         wait(lambda: draft.body_edit._ready)
         spin(0.1)
-        with answers(NO) as asked:
+        with answers(CANCEL) as asked:
             self.assertFalse(draft._has_changes())
             self.type_text(draft)
             self.window._new_message()
@@ -242,7 +243,7 @@ class ComposeTests(WindowTestCase):
             self.assertFalse(self.window.close())
             self.assertEqual(len(asked), 2)
             self.assertFalse(draft._closing)
-        with answers(YES):
+        with answers(DISCARD):
             self.window._new_message()
             self.assertIsNot(self.window._compose_widget, draft)
 
@@ -255,10 +256,10 @@ class ComposeTests(WindowTestCase):
         message_window.show()
         message_window._show_compose()
         message_window._compose_widget.subject_edit.setText("two")
-        with answers(YES, NO):
+        with answers(DISCARD, CANCEL):
             self.assertFalse(self.window._confirm_close())
         self.assertFalse(first._closing)
-        with answers(NO):
+        with answers(CANCEL):
             self.assertFalse(message_window.close())
 
 
@@ -489,7 +490,7 @@ class UnreadBadgeTests(WindowTestCase):
         items = self.window._folder_panel._folder_items
         before = items[f"{self.account_id}:work"]
         self.window._load_folders(self.account_id)
-        wait(lambda: items.get(f"{self.account_id}:work") not in (None, before))
+        wait(lambda: items.get(f"{self.account_id}:work") and items[f"{self.account_id}:work"] is not before)
         self.assertEqual(shown("work"), 1)
 
     def test_old_unread_messages_count(self):

@@ -1,0 +1,367 @@
+"""Tests for drafts, settings, popups, the log file and opened attachments. Everything stays offline."""
+
+import logging
+import os
+import shutil
+import stat
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from PySide6.QtWidgets import QDialog, QMessageBox, QSystemTrayIcon
+
+from mailbench import log as log_module
+from mailbench.dialogs.dialogs import SettingsDialog
+from mailbench.kerio_client import KerioError
+from mailbench.opened_files import OpenedFiles
+from tests.test_review_fixes import (  # noqa: F401
+    CANCEL, DISCARD, WindowTestCase, answers, spin, tearDownModule, wait, warnings
+)
+
+SAVE = QMessageBox.StandardButton.Save
+
+
+class DraftTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.account_id = self.window._current_account_id
+        self.window.connected_accounts.add(self.account_id)
+        self.window.db.save_folder(self.account_id, "d", "Drafts", folder_type="drafts")
+        self.mails = {}  # What is on the server
+        self.sent = []
+        self.error = None
+        self.delay = 0
+        self.number = 0
+        self.session = mock.Mock(call=self.call)
+        self.session.config.server = "mail.x"
+        self.session.config.email = "me@x.com"
+        self.session.config.display_name = ""
+        self.session.upload_attachment = lambda name, content, *args: (f"up-{name}", None)
+        self.session.download_attachment = lambda url, name: b"file"
+        self.window.kerio_pool._sessions[self.account_id] = self.session
+
+    def call(self, method, params=None):
+        if method == "Mails.create":
+            time.sleep(self.delay)
+            if self.error:
+                raise self.error
+            mail = params["mails"][0]
+            if any("@" not in r["address"] for r in mail["to"]):
+                return {"errors": [{"message": "Invalid address"}]}
+            if mail.get("send"):
+                self.sent.append(mail)
+                return {"result": [{"id": "sent"}]}
+            self.number += 1
+            self.mails[f"m{self.number}"] = mail
+            return {"result": [{"inputIndex": 0, "id": f"m{self.number}"}]}
+        if method == "Mails.remove":
+            for item_id in params["ids"]:
+                self.mails.pop(item_id, None)
+        return {}
+
+    def compose(self, **kwargs):
+        self.window._show_compose(**kwargs)
+        widget = self.window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        spin(0.1)
+        return widget
+
+    def autosave(self, widget):
+        number = self.number
+        widget._autosave()
+        wait(lambda: self.number > number and not widget._saving)
+
+    def test_autosave_keeps_one_copy(self):
+        widget = self.compose()
+        widget._autosave()
+        spin(0.3)
+        self.assertEqual(self.mails, {})  # Nothing was written yet
+        widget.subject_edit.setText("Plan")
+        self.type_text(widget, "first")
+        self.autosave(widget)
+        self.assertIn("Saved ", widget._draft_label.text())
+        self.type_text(widget, "second")
+        self.autosave(widget)
+        (item_id, mail), = self.mails.items()
+        self.assertEqual((item_id, mail["subject"], mail["folderId"]), ("m2", "Plan", "d"))
+        self.assertNotIn("send", mail)
+        self.assertIn("second", mail["displayableParts"][0]["content"])
+        widget._autosave()
+        spin(0.3)
+        self.assertEqual(self.number, 2)  # Nothing changed
+        widget._closing = True
+
+    def test_half_typed_address(self):
+        widget = self.compose()
+        widget.to_edit.setText("ann@x.com, bo")
+        self.autosave(widget)
+        self.assertEqual([r["address"] for r in self.mails["m1"]["to"]], ["ann@x.com"])
+        widget._closing = True
+
+    def test_can_be_turned_off(self):
+        self.window.db.set_setting("autosave_drafts", "0")
+        widget = self.compose()
+        widget.subject_edit.setText("x")
+        widget._autosave()
+        spin(0.3)
+        self.assertEqual(self.mails, {})
+        widget._closing = True
+
+    def test_sending_removes_it(self):
+        widget = self.compose()
+        widget.to_edit.setText("ann@x.com")
+        self.delay = 0.3
+        widget._autosave()
+        wait(lambda: widget._saving)
+        widget._send()  # While it is being saved
+        wait(lambda: self.window._compose_widget is None)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.mails, {})
+
+    def test_failed_sending_keeps_it(self):
+        widget = self.compose()
+        widget.to_edit.setText("ann@x.com")
+        self.autosave(widget)
+        self.error = KerioError("Quota reached")
+        with warnings() as shown:
+            widget._send()
+            wait(lambda: shown)
+        self.assertEqual(list(self.mails), ["m1"])
+        widget._closing = True
+
+    def test_closing(self):
+        widget = self.compose()
+        widget.subject_edit.setText("one")
+        with answers(CANCEL):
+            self.assertFalse(widget.confirm_discard())
+        with answers(SAVE):
+            widget._discard()
+        self.assertIsNone(self.window._compose_widget)
+        self.assertEqual([m["subject"] for m in self.mails.values()], ["one"])
+
+        widget = self.compose()
+        widget.subject_edit.setText("two")
+        self.autosave(widget)
+        with answers(DISCARD):
+            widget._discard()
+        wait(lambda: len(self.mails) == 1)
+        self.assertEqual([m["subject"] for m in self.mails.values()], ["one"])
+
+    def test_stays_open_if_it_can_not_be_saved(self):
+        widget = self.compose()
+        widget.subject_edit.setText("one")
+        self.error = KerioError("Quota reached")
+        with answers(SAVE), warnings() as shown:
+            self.assertFalse(widget.confirm_discard())
+        self.assertIn("Quota reached", shown[0])
+        self.assertTrue(widget.isEnabled())
+        self.assertFalse(widget._closing)
+        widget._closing = True
+
+    def test_no_copies_without_an_id(self):
+        widget = self.compose()
+        with mock.patch.object(self.window.sync_manager, "create_draft", return_value=None) as create:
+            for subject in ("a", "b", "c"):
+                widget.subject_edit.setText(subject)
+                widget._autosave()
+                wait(lambda: widget._saving)
+                wait(lambda: not widget._saving)
+        self.assertEqual(create.call_count, 1)
+        self.assertIn("Draft not saved", widget._draft_label.text())
+        widget._closing = True
+
+    def test_continue_a_draft(self):
+        self.mails["old"] = {}
+        window = self.window
+        window._load_messages(self.account_id, "d")
+        window._display_messages([{"item_id": "old", "subject": "Plan", "sender_email": "me@x.com"}])
+        data = {"item_id": "old", "body": "<p>Hello</p>", "body_type": "html", "to": "ann@x.com", "cc": "",
+                "bcc": "boss@x.com", "attachments": [{"name": "a.pdf", "url": "/a", "size": 4}]}
+        with mock.patch.object(window.sync_manager, "fetch_message_body",
+                               lambda account_id, item_id, callback: callback(True, data)):
+            window._on_message_double_clicked(window._message_model.index(0))
+        widget = window._compose_widget
+        wait(lambda: widget.body_edit._ready and widget._attachments[0]["content"])
+        spin(0.2)
+        self.assertEqual(widget.subject_edit.text(), "Plan")
+        self.assertFalse(widget.bcc_edit.isHidden())
+        self.assertFalse(widget._has_changes())
+        self.type_text(widget, "More")
+        self.autosave(widget)
+        (item_id, mail), = self.mails.items()
+        self.assertEqual(item_id, "m1")
+        self.assertEqual(mail["bcc"], [{"address": "boss@x.com"}])
+        self.assertEqual([a["name"] for a in mail["attachments"]], ["a.pdf"])
+        self.assertIn("Hello", mail["displayableParts"][0]["content"])
+        widget._send()
+        wait(lambda: self.sent)
+        self.assertEqual(self.sent[0]["bcc"], [{"address": "boss@x.com"}])
+        wait(lambda: not self.mails)
+
+
+class SettingsTests(WindowTestCase):
+    def test_saved_and_applied(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, folder)
+        dialog = SettingsDialog(self.window, self.window.db, self.window)
+        self.assertEqual(dialog.popups_combo.currentData(), "off")
+        self.assertTrue(dialog.autosave_check.isChecked())
+        dialog.popups_combo.setCurrentIndex(dialog.popups_combo.findData("all"))
+        dialog.autosave_check.setChecked(False)
+        dialog.save_dir_edit.setText("/does/not/exist")
+        with warnings() as shown:
+            dialog._save()
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(dialog.result(), 0)
+        dialog.save_dir_edit.setText(folder)
+        dialog._save()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        again = SettingsDialog(self.window, self.window.db, self.window)
+        self.assertEqual((again.popups_combo.currentData(), again.autosave_check.isChecked(),
+                          again.save_dir_edit.text()), ("all", False, folder))
+
+
+class PopupTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.account_id = self.window._current_account_id
+        self.popups = self.window._popups
+        self.shown = []
+        self.messages = {}
+        for patcher in (
+            mock.patch("mailbench.new_mail.DesktopPopups", side_effect=OSError("not here")),
+            mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True),
+            mock.patch.object(QSystemTrayIcon, "supportsMessages", lambda: True),
+            mock.patch.object(QSystemTrayIcon, "showMessage", lambda tray, title, text, *args:
+                              self.shown.append((title, text))),
+            mock.patch.object(self.window.sync_manager, "fetch_newest", lambda account_id, folder_id, callback:
+                              callback(True, None, self.messages[folder_id])),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def turn_on(self, mode):
+        self.window.db.set_setting("popups", mode)
+        self.popups.apply_setting()
+
+    def mail(self, subject, minutes_ago=0, read=False, sender="ann@x.com"):
+        received = datetime.now(timezone(timedelta(hours=-6))) - timedelta(minutes=minutes_ago)
+        return {"item_id": subject, "subject": subject, "sender_name": "Ann", "sender_email": sender,
+                "is_read": read, "date_received": f"{received:%Y%m%dT%H%M%S%z}"}
+
+    def check(self, **counts):
+        names = {"inbox": "INBOX", "odoo": "Helpdesk - Odoo", "junk": "Junk E-mail"}
+        self.popups.check(self.account_id, [
+            {"id": key, "name": names[key], "type": "FMail", "messageUnread": unread, "messageCount": total}
+            for key, (unread, total) in counts.items()])
+
+    def test_all_folders(self):
+        self.turn_on("all")
+        self.messages = {"odoo": [self.mail("old", 60), self.mail("seen", read=True)], "junk": [self.mail("spam")]}
+        self.check(odoo=(1, 5), junk=(0, 0))
+        self.assertEqual(self.shown, [])  # Not for what was there before
+        self.messages["odoo"].insert(0, self.mail("Date range"))
+        self.check(odoo=(2, 6), junk=(1, 1))
+        self.assertEqual(self.shown, [("Ann in Helpdesk - Odoo", "Date range")])
+        self.check(odoo=(3, 6), junk=(1, 1))  # Marked as unread
+        self.assertEqual(len(self.shown), 1)
+        # One was read while another arrived
+        self.messages["odoo"].insert(0, self.mail("Next"))
+        self.check(odoo=(3, 7), junk=(1, 1))
+        self.assertEqual(self.shown[1:], [("Ann in Helpdesk - Odoo", "Next")])
+
+    def test_inbox_only_and_off(self):
+        self.messages = {"inbox": [self.mail("a"), self.mail("b")], "odoo": [self.mail("c")]}
+        self.check(inbox=(0, 0), odoo=(0, 0))
+        self.check(inbox=(2, 2), odoo=(1, 1))
+        self.assertEqual(self.shown, [])
+        self.turn_on("inbox")
+        self.check(inbox=(3, 3), odoo=(2, 2))
+        self.assertEqual(self.shown, [("2 new messages", "Ann")])
+        self.turn_on("off")
+        self.assertIsNone(self.popups._tray)
+
+    def test_blocked_senders(self):
+        self.turn_on("all")
+        self.messages = {"inbox": [self.mail("a", sender="bad@x.com")]}
+        self.check(inbox=(0, 0))
+        with mock.patch.object(self.window.blocklist_manager, "is_blocked", return_value=(True, "email")):
+            self.check(inbox=(1, 1))
+        self.assertEqual(self.shown, [])
+
+    def test_click_opens_the_folder(self):
+        self.turn_on("all")
+        self.popups.show("a", "b", (self.account_id, "odoo"))
+        with mock.patch.object(self.window, "_load_messages") as load:
+            self.popups._tray.messageClicked.emit()
+        load.assert_called_once_with(self.account_id, "odoo")
+
+    def test_failed_popup_reconnects(self):
+        broken, working = mock.Mock(), mock.Mock()
+        broken.show.side_effect = OSError("closed")
+        with mock.patch("mailbench.new_mail.DesktopPopups", side_effect=[broken, working]), \
+                mock.patch("mailbench.new_mail.sys.platform", "linux"):
+            self.turn_on("all")
+            self.assertFalse(self.popups.show("a", "b"))
+            self.assertTrue(self.popups.show("a", "b"))
+        broken.close.assert_called_once()
+        working.show.assert_called_once_with("a", "b", None)
+
+
+class LogTests(unittest.TestCase):
+    def test_log_file(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "logs" / "mailbench.log"
+        logger = logging.getLogger("mailbench")
+        with mock.patch("sys.excepthook"), mock.patch("threading.excepthook"):
+            log_module.set_up(path)
+        handler = logger.handlers[-1]
+        self.addCleanup(handler.close)
+        self.addCleanup(logger.removeHandler, handler)
+        for _ in range(3):
+            logger.warning("Failed: %s", "https://mail.x/a?version=1&sid=SECRET&b=2 {'token': 'SECRET', \"password\": \"SECRET\"}")
+        text = path.read_text()
+        self.assertEqual(text.count("Failed:"), 1)
+        self.assertNotIn("SECRET", text)
+        self.assertIn("&b=2", text)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+
+class OpenedFileTests(WindowTestCase):
+    def test_deleted_unless_saved_by_the_user(self):
+        files = OpenedFiles()
+        path = files.add("../../ev:il.pdf", b"x")
+        self.assertEqual(os.path.basename(path), "_.._ev_il.pdf")
+        self.assertFalse(os.stat(path).st_mode & 0o222)
+        long = files.add("ä" * 400 + ".pdf", b"x")
+        self.assertTrue(long.endswith(".pdf"))
+        changed = files.add("b.txt", b"x")
+        os.chmod(changed, 0o600)
+        folder = files._folder
+        files.delete()
+        self.assertFalse(os.path.exists(path) or os.path.exists(long))
+        self.assertTrue(os.path.exists(changed))
+        os.remove(changed)
+        shutil.rmtree(folder)
+
+    def test_web_pages_get_a_warning(self):
+        for name in ("Invoice.HTML", "a.htm", "logo.svg", "a.html ."):
+            self.assertTrue(self.window._get_attachment_warning(name)[0], name)
+        self.assertFalse(self.window._get_attachment_warning("a.pdf")[0])
+
+    def test_old_texts_are_removed(self):
+        db = self.window.db
+        account_id = self.window._current_account_id
+        db.save_message(account_id, "f", "A", subject="Kept", body="TOPSECRETBODY" * 50, body_preview="TOPSECRETBODY")
+        db.remove_stored_bodies()
+        self.assertEqual(db.get_message_by_item_id("A")["subject"], "Kept")
+        self.assertNotIn(b"TOPSECRETBODY", Path(db.db_path).read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,8 +3,10 @@
 import json
 import os
 import re
+import time
 import html as html_module
 from datetime import datetime
+from typing import Optional
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -24,9 +26,10 @@ from mailbench.addresses import (
 from shiboken6 import isValid
 
 from mailbench import theme
+from mailbench.drafts import Draft
 from mailbench.html_safety import sanitize_html
 from mailbench.icons import set_icon
-from mailbench.views.widgets import AttachmentArea, create_attachment_card, update_web_view
+from mailbench.views.widgets import AttachmentArea, ElidedLabel, create_attachment_card, update_web_view
 
 # Check for WebEngine availability
 HAS_WEBENGINE = False
@@ -583,8 +586,13 @@ class ComposeWidget(QWidget):
     message_sent = Signal()
     compose_cancelled = Signal()
 
+    AUTOSAVE_MS = 30_000
+    # Each save uploads the files again, so do it less often for big ones
+    _LARGE_FILES = 5_000_000
+    _LARGE_AUTOSAVE_SECONDS = 300
+
     def __init__(self, parent, db, sync_manager, account_id=None,
-                 reply_to=None, forward=None, attachments=None, signature=None,
+                 reply_to=None, forward=None, draft=None, attachments=None, signature=None,
                  font_size=12, zoom=100, default_attach_dir=None):
         super().__init__(parent)
         self.db = db
@@ -602,8 +610,12 @@ class ComposeWidget(QWidget):
         self._sent = False
         self._closing = False  # Sent, or the user agreed to discard
 
+        self._draft: Optional[Draft] = None  # The copy on the server
+        self._saved_state = None  # What was saved last
+        self._saving = False
+
         # Quoted content comes from someone else, so be careful with its images
-        quoted = reply_to or forward
+        quoted = reply_to or forward or draft
         self._allow_remote_images = not quoted or quoted.get('allow_remote_images', False)
 
         self._create_ui()
@@ -615,6 +627,8 @@ class ComposeWidget(QWidget):
         elif forward:
             self._setup_forward(forward)
             self._add_received_files(forward.get('attachments') or [])
+        elif draft:
+            self._setup_draft(draft)
         else:
             # New message - insert signature
             self._setup_new_message()
@@ -623,6 +637,12 @@ class ComposeWidget(QWidget):
         if not self._use_webengine:
             self.body_edit.document().setModified(False)
         self._initial_state = self._get_current_state()
+
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setInterval(self.AUTOSAVE_MS)
+        self._draft_timer.timeout.connect(self._autosave)
+        self._draft_timer.start()
+        self._last_save = 0.0
 
     def _create_ui(self):
         layout = QVBoxLayout(self)
@@ -636,6 +656,10 @@ class ComposeWidget(QWidget):
         self._title_label = QLabel("New Message")
         self._title_label.setStyleSheet("font-weight: 600; font-size: 15pt;")
         title_bar.addWidget(self._title_label)
+        self._draft_label = ElidedLabel()
+        theme.set_role(self._draft_label, "muted")
+        title_bar.addSpacing(10)
+        title_bar.addWidget(self._draft_label)
         title_bar.addStretch()
 
         self._send_btn = theme.make_primary(QPushButton("Send"))
@@ -681,10 +705,18 @@ class ComposeWidget(QWidget):
         self.cc_edit = AddressLineEdit()
         header.addWidget(self.cc_edit, 2, 1)
 
+        # BCC, only for drafts that have it, as those can come from other programs
+        self._bcc_label = QLabel("BCC:")
+        header.addWidget(self._bcc_label, 3, 0)
+        self.bcc_edit = AddressLineEdit()
+        header.addWidget(self.bcc_edit, 3, 1)
+        self._bcc_label.hide()
+        self.bcc_edit.hide()
+
         # Subject
-        header.addWidget(QLabel("Subject:"), 3, 0)
+        header.addWidget(QLabel("Subject:"), 4, 0)
         self.subject_edit = QLineEdit()
-        header.addWidget(self.subject_edit, 3, 1)
+        header.addWidget(self.subject_edit, 4, 1)
 
         layout.addLayout(header)
 
@@ -1265,6 +1297,26 @@ class ComposeWidget(QWidget):
 
         self.to_edit.setFocus()
 
+    def _setup_draft(self, draft):
+        """Continue writing a saved message."""
+        self._compose_type = "Draft"
+        self._title_label.setText(self._compose_type)
+        self._draft = Draft(self.sync_manager, self.account_id, draft['item_id'])
+        self.to_edit.setText(draft.get('to', ''))
+        self.cc_edit.setText(draft.get('cc', ''))
+        if draft.get('bcc'):
+            self.bcc_edit.setText(draft['bcc'])
+            self._bcc_label.show()
+            self.bcc_edit.show()
+        self.subject_edit.setText(draft.get('subject', ''))
+        body = draft.get('body', '')
+        if draft.get('body_type') == 'html':
+            body = sanitize_html(body)
+        else:
+            body = html_module.escape(body).replace('\n', '<br>')
+        self.body_edit.setHtml(body)
+        self._add_received_files(draft.get('attachments') or [])
+
     def _setup_reply(self, original_message):
         """Setup for reply."""
         reply_all = original_message.get('reply_all', False)
@@ -1531,11 +1583,12 @@ class ComposeWidget(QWidget):
 
         to_list = split_addresses(self.to_edit.text())
         cc_list = split_addresses(self.cc_edit.text())
+        bcc_list = split_addresses(self.bcc_edit.text())
         if not to_list:
             QMessageBox.warning(self, "Error", "To field is required")
             return
 
-        invalid = [addr for addr in to_list + cc_list if not is_valid_address(addr)]
+        invalid = [addr for addr in to_list + cc_list + bcc_list if not is_valid_address(addr)]
         if invalid:
             QMessageBox.warning(
                 self, "Error",
@@ -1549,13 +1602,7 @@ class ComposeWidget(QWidget):
             QMessageBox.warning(self, "Error", "Please select a From account")
             return
 
-        # Never leave out a file without saying so
-        missing = [att for att in self._attachments if att.get('content', b'') is None]
-        if missing:
-            failed = [f"{att['name']}: {att['error']}" for att in missing if att['error']]
-            QMessageBox.warning(self, "Attachments", "These files could not be downloaded. Try again or remove them "
-                                "with the menu on each one:\n\n" + "\n".join(failed) if failed else
-                                "The attachments are still being downloaded, try again in a moment.")
+        if not self._check_files():
             return
 
         # Set before reading the body, as that keeps processing clicks while waiting
@@ -1576,9 +1623,120 @@ class ComposeWidget(QWidget):
             subject=subject,
             body=body,
             cc=cc_list,
+            bcc=bcc_list,
             attachments=self._attachments,
-            callback=self._on_sent
+            callback=self._on_sent,
+            draft=self._draft
         )
+
+    def _check_files(self) -> bool:
+        """Check that all files are downloaded, as none must be left out without saying so."""
+        missing = [att for att in self._attachments if att.get('content', b'') is None]
+        if missing:
+            failed = [f"{att['name']}: {att['error']}" for att in missing if att['error']]
+            QMessageBox.warning(self, "Attachments", "These files could not be downloaded. Try again or remove them "
+                                "with the menu on each one:\n\n" + "\n".join(failed) if failed else
+                                "The attachments are still being downloaded, try again in a moment.")
+        return not missing
+
+    # ==================== Drafts ====================
+
+    def _autosave(self):
+        """Save a draft if something changed, without disturbing the user."""
+        files = [att for att in self._attachments if att.get('content', b'') is not None]
+        wait = self._LARGE_AUTOSAVE_SECONDS if sum(len(att['content']) for att in files) > self._LARGE_FILES else 0
+        if self._sending or self._closing or self._saving or time.monotonic() - self._last_save < wait:
+            return
+        if self.db.get_setting("autosave_drafts", "1") != "1":
+            return
+        if any(att.get('content', b'') is None and not att['error'] for att in self._attachments):
+            return  # Wait for the downloads, as the draft would replace the one that has the files
+
+        def save(html, modified):
+            if (isValid(self) and not (self._sending or self._closing or self._saving)
+                    and (modified or self._get_current_state() != self._initial_state)):
+                self._save_draft(html)
+
+        if self._use_webengine:
+            def on_html(html):
+                if isValid(self):
+                    self.body_edit._run_js('window.editorModified', lambda modified: save(html, modified is not False))
+
+            if self.body_edit._ready:
+                self.body_edit.toHtml(on_html)
+        else:
+            save(self.body_edit.toHtml(), self.body_edit.document().isModified())
+
+    def _save_draft(self, html: str, on_done=None):
+        """Save the message on the server in the background, unless it already is. Calls on_done(success, error)."""
+        files = [att for att in self._attachments if att.get('content', b'') is not None]
+        if len(files) < len(self._attachments) and self._draft and not self._saved_state:
+            return  # The draft on the server has files that could not be downloaded
+        index = self.from_combo.currentIndex()
+        if not 0 <= index < len(self._accounts):
+            if on_done:
+                on_done(False, "Please select a From account")
+            return
+        state = (html, self._get_current_state(), [id(att['content']) for att in files])
+        if state == self._saved_state:
+            if on_done:
+                on_done(True, None)
+            return
+
+        account_id = self._accounts[index]['id']
+        if self._draft and self._draft.account_id != account_id:
+            self._draft.discard()
+            self._draft = None
+        if not self._draft or self._draft.finished:
+            self._draft = Draft(self.sync_manager, account_id)
+        self._saving = True
+
+        def on_saved(success, error):
+            self._saving = False
+            self._last_save = time.monotonic()
+            if success:
+                self._saved_state = state
+            if isValid(self):
+                now = datetime.now().strftime('%I:%M %p').lstrip('0')
+                self._draft_label.setText(f"Saved {now}" if success else f"Draft not saved: {error}")
+                self._draft_label.setToolTip(self._draft_label.text())
+            if on_done:
+                on_done(success, error)
+
+        self._draft.save(on_saved, to=split_addresses(self.to_edit.text()), cc=split_addresses(self.cc_edit.text()),
+                         bcc=split_addresses(self.bcc_edit.text()), subject=self.subject_edit.text().strip(),
+                         body=html, attachments=files)
+
+    def _save_and_wait(self) -> bool:
+        """Save the draft before closing. Returns whether it worked, after telling the user if not."""
+        if not self._check_files():
+            return False
+        html = self.body_edit.toHtmlSync() if self._use_webengine else self.body_edit.toHtml()
+        result = []
+        if html is not None:
+            loop = QEventLoop()
+            deadline = QTimer()
+            deadline.setSingleShot(True)
+            deadline.timeout.connect(loop.quit)
+            deadline.start(60_000)
+            self._draft_timer.stop()
+            self.setEnabled(False)
+            self._draft_label.setText("Saving...")
+
+            def on_done(success, error):
+                result.extend((success, error))
+                loop.quit()
+
+            self._save_draft(html, on_done)  # After one that is still running
+            if not result:
+                loop.exec()
+            self.setEnabled(True)
+            self._draft_timer.start()
+        if result and result[0]:
+            return True
+        reason = result[1] if result else "No answer"
+        QMessageBox.warning(self, "Draft", f"The message could not be saved, so it stays open.\n\n{reason}")
+        return False
 
     def _set_sending(self, sending: bool):
         """Update the state so a message can't be sent twice."""
@@ -1603,6 +1761,7 @@ class ComposeWidget(QWidget):
         return {
             'to': self.to_edit.text(),
             'cc': self.cc_edit.text(),
+            'bcc': self.bcc_edit.text(),
             'subject': self.subject_edit.text(),
             'from_idx': self.from_combo.currentIndex(),
             'attachments': len(self._attachments)
@@ -1622,26 +1781,35 @@ class ComposeWidget(QWidget):
         self._initial_state = self._get_current_state()
 
     def confirm_discard(self) -> bool:
-        """Ask before losing an unsent message. Returns True if it can be closed."""
+        """Offer to keep an unsent message as a draft. Returns True if it can be closed."""
+        button = QMessageBox.StandardButton
         if self._closing:
             return True
+        if not self.isEnabled():
+            return False  # Being saved after an earlier question
         if self._sending:
-            question = "This message is still being sent. Close it anyway?"
-        elif self._has_changes():
-            question = "Discard this message?"
-        else:
-            question = None
-
-        if question:
-            result = QMessageBox.question(
-                self, "Discard", question,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
-            )
-            if result != QMessageBox.StandardButton.Yes:
+            result = QMessageBox.question(self, "Close", "This message is still being sent. Close it anyway?",
+                                          button.Yes | button.No, button.No)
+            if result != button.Yes:
                 return False
+        elif self._has_changes():
+            question = "Save this message as a draft?"
+            if self._draft:
+                question += "\n\nDiscard deletes the draft that is already saved."
+            result = QMessageBox.question(self, "Close", question,
+                                          button.Save | button.Discard | button.Cancel, button.Save)
             if self._closing:
                 return True  # Sent while the question was open
+            if result == button.Save:
+                if not self._save_and_wait():
+                    return False
+            elif result == button.Discard:
+                if self._draft:
+                    self._draft.discard()
+                    self._draft = None
+                    self._saved_state = None
+            else:
+                return False
 
         self._closing = True
         return True
@@ -1667,6 +1835,7 @@ class ComposeWidget(QWidget):
         """Set the address book for To/CC autocomplete."""
         self.to_edit.set_address_book(addresses)
         self.cc_edit.set_address_book(addresses)
+        self.bcc_edit.set_address_book(addresses)
 
     def set_zoom(self, zoom_factor):
         """Set zoom level for the compose body (display only, doesn't affect sent email)."""

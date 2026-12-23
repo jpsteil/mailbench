@@ -287,7 +287,7 @@ class SettingsDialog(QDialog):
         self.app = app
 
         self.setWindowTitle("Settings")
-        self.setMinimumSize(450, 250)
+        self.setMinimumWidth(620)
         self.setWindowModality(Qt.WindowModality.WindowModal)
 
         self._create_ui()
@@ -334,64 +334,86 @@ class SettingsDialog(QDialog):
 
     def _create_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        form = QGridLayout()
+        form.setColumnStretch(1, 1)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        layout.addLayout(form)
 
-        # Font size
-        font_layout = QHBoxLayout()
-        font_layout.addWidget(QLabel("Font Size:"))
+        def add_section(title):
+            label = QLabel(title)
+            label.setStyleSheet("font-weight: 600; font-size: 13pt;")
+            row = form.rowCount()
+            if row > 1:
+                form.setRowMinimumHeight(row, 10)
+                row += 1
+            form.addWidget(label, row, 0, 1, 2)
+
+        def add_row(name, *widgets, stretch=False):
+            row = form.rowCount()
+            if name:
+                form.addWidget(QLabel(name), row, 0)
+            line = QHBoxLayout()
+            line.setSpacing(8)
+            for widget in widgets:
+                line.addWidget(widget, 1 if stretch and widget is widgets[0] else 0)
+            if not stretch:
+                line.addStretch()
+            form.addLayout(line, row, 1)
+
+        def add_button(text, handler):
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda: handler())
+            return button
+
+        add_section("Appearance")
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems(["System", "Light", "Dark"])
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findText(self.db.get_setting("theme", "System"))))
+        add_row("Theme", self.theme_combo)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(6, 24)
         self.font_spin.setValue(getattr(self.app, 'font_size', 12))
-        font_layout.addWidget(self.font_spin)
-        font_layout.addStretch()
-        layout.addLayout(font_layout)
+        add_row("Font size", self.font_spin)
 
-        # Theme
-        theme_layout = QHBoxLayout()
-        theme_layout.addWidget(QLabel("Theme:"))
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["System", "Light", "Dark"])
-        current_theme = self.db.get_setting("theme", "System")
-        index = self.theme_combo.findText(current_theme)
-        if index >= 0:
-            self.theme_combo.setCurrentIndex(index)
-        theme_layout.addWidget(self.theme_combo)
-        theme_layout.addStretch()
-        layout.addLayout(theme_layout)
+        add_section("Notifications")
+        self.popups_combo = QComboBox()
+        for text, value in (("Off", "off"), ("For the inbox", "inbox"), ("For all folders", "all")):
+            self.popups_combo.addItem(text, value)
+        self.popups_combo.setCurrentIndex(max(0, self.popups_combo.findData(self.db.get_setting("popups", "off"))))
+        add_row("Desktop popups for new mail", self.popups_combo, add_button("Test", self._test_popup))
 
-        # Default save directory
-        save_layout = QHBoxLayout()
-        save_layout.addWidget(QLabel("Downloads Directory:"))
-        current_dir = self.db.get_setting("default_save_directory", "")
-        if not current_dir:
-            current_dir = self._get_default_downloads_dir()
-        self.save_dir_edit = QLineEdit(current_dir)
-        save_layout.addWidget(self.save_dir_edit, 1)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(self._browse_save_dir)
-        save_layout.addWidget(browse_btn)
-        layout.addLayout(save_layout)
+        add_section("Writing")
+        self.autosave_check = QCheckBox("Save automatically while writing")
+        self.autosave_check.setChecked(self.db.get_setting("autosave_drafts", "1") == "1")
+        add_row("Drafts", self.autosave_check)
 
-        # Desktop launcher
-        launcher_layout = QHBoxLayout()
-        launcher_layout.addWidget(QLabel("Desktop Launcher:"))
-        install_btn = QPushButton("Install")
-        install_btn.clicked.connect(self._install_launcher)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._remove_launcher)
-        launcher_layout.addWidget(install_btn)
-        launcher_layout.addWidget(remove_btn)
-        launcher_layout.addStretch()
-        layout.addLayout(launcher_layout)
+        add_section("Files")
+        self.save_dir_edit = QLineEdit(self.db.get_setting("default_save_directory", "")
+                                       or self._get_default_downloads_dir())
+        add_row("Downloads folder", self.save_dir_edit, add_button("Browse...", self._browse_save_dir), stretch=True)
+
+        add_section("Desktop")
+        add_row("App launcher", add_button("Install", self._install_launcher),
+                add_button("Remove", self._remove_launcher))
 
         layout.addStretch()
+        layout.addSpacing(12)
 
         # Buttons
         btn_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         btn_box.accepted.connect(self._save)
         btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
+
+    def _test_popup(self):
+        """Show a popup, to check that the desktop allows them."""
+        if not self.app._popups.show("Mailbench", "Popups for new mail look like this."):
+            QMessageBox.warning(self, "Popups", "This desktop doesn't support popups from Mailbench.")
 
     def _browse_save_dir(self):
         """Browse for save directory."""
@@ -404,6 +426,11 @@ class SettingsDialog(QDialog):
 
     def _save(self):
         """Save settings."""
+        save_dir = self.save_dir_edit.text().strip()
+        if not os.path.isdir(save_dir):
+            QMessageBox.warning(self, "Settings", "The downloads folder doesn't exist.")
+            return
+
         font_size = self.font_spin.value()
         self.db.set_setting("font_size", str(font_size))
         if hasattr(self.app, 'font_size'):
@@ -417,9 +444,9 @@ class SettingsDialog(QDialog):
         if hasattr(self.app, '_apply_theme_setting'):
             self.app._apply_theme_setting(theme)
 
-        save_dir = self.save_dir_edit.text().strip()
-        if save_dir and os.path.isdir(save_dir):
-            self.db.set_setting("default_save_directory", save_dir)
+        self.db.set_setting("default_save_directory", save_dir)
+        self.db.set_setting("autosave_drafts", "1" if self.autosave_check.isChecked() else "0")
+        self.db.set_setting("popups", self.popups_combo.currentData())
 
         self.accept()
 

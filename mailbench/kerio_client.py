@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import json
+import logging
 import threading
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
@@ -12,8 +17,11 @@ from urllib.parse import urljoin
 import re
 import requests
 
-from mailbench.addresses import format_address, parse_email_address
+from mailbench.addresses import format_address, is_valid_address, parse_email_address
 from mailbench.calendar_data import format_datetime
+
+
+log = logging.getLogger(__name__)
 
 
 def clean_error_message(msg: str) -> str:
@@ -35,6 +43,21 @@ def clean_error_message(msg: str) -> str:
     return cleaned.strip()
 
 
+def remove_session_id(url: str) -> str:
+    """Remove the session ID from the address of a file on the server."""
+    return re.sub(r'(?<=[?&;])sid=[^&#]*(?:&amp;|&)?', '', url).rstrip('?&')
+
+
+def embedded_image_pattern(server: str) -> re.Pattern:
+    """Get a pattern for the images in an HTML body that are attachments on the server.
+
+    The groups are what comes before the address, and the address without the server.
+    """
+    return re.compile(
+        r'((?:\b(?:src|background)\s*=\s*["\']?|\burl\(\s*(?:["\']|&quot;|&#39;)?)\s*)'
+        rf'https://{re.escape(server)}(/webmail/api/download/(?:(?!&quot;|&#39;)[^\s"\'<>)])*)', re.IGNORECASE)
+
+
 @dataclass
 class KerioConfig:
     """Configuration for a Kerio Connect connection."""
@@ -48,6 +71,9 @@ class KerioConfig:
 class KerioSession:
     """Manages a single Kerio Connect JSON-RPC session."""
 
+    _FRESH_SECONDS = 10  # A session can't have expired this soon
+    _RETRY_LOGIN_SECONDS = 300
+
     def __init__(self, config: KerioConfig):
         self.config = config
         self.base_url = f"https://{config.server}/webmail/api/jsonrpc/"
@@ -56,6 +82,11 @@ class KerioSession:
         self.session.verify = True  # SSL verification
         self._request_id = 0
         self._lock = threading.Lock()
+        self._login_lock = threading.RLock()  # Again from login(), which makes calls
+        self._login_time = 0.0
+        self._login_error = ""  # Why logging in again was refused
+        self._retry_login_at = 0.0
+        self.closed = False  # Logged out for good
 
     def _next_id(self) -> int:
         with self._lock:
@@ -63,7 +94,40 @@ class KerioSession:
             return self._request_id
 
     def call(self, method: str, params: Optional[Dict] = None) -> Dict:
-        """Make a JSON-RPC call."""
+        """Make a JSON-RPC call. Logs in again if the session expired."""
+        token = self.token
+        try:
+            return self._post(method, params, token)
+        except KerioError as e:
+            # The server refuses such calls before doing anything, so they can be repeated
+            if e.code != KerioError.SESSION_EXPIRED or not token or self.closed or not self._renew(token):
+                raise
+        return self._post(method, params, self.token)
+
+    def _renew(self, old_token: str) -> bool:
+        """Log in again, unless another thread just did. Returns False if the session wasn't the problem."""
+        with self._login_lock:
+            if self.token != old_token:
+                return True
+            now = time.monotonic()
+            if now - self._login_time < self._FRESH_SECONDS:
+                return False
+            if now >= self._retry_login_at:
+                self.session.cookies.clear()
+                try:
+                    if self.login():
+                        log.info("Logged in again")
+                        return True
+                    self._login_error = "no session"
+                except KerioError as e:
+                    self._login_error = e.message
+                log.warning("Logging in again failed: %s", self._login_error)
+                # Trying a changed password over and over could lock the account
+                self._retry_login_at = now + self._RETRY_LOGIN_SECONDS
+            raise KerioError(f"The login expired, and logging in again failed: {self._login_error}")
+
+    def _post(self, method: str, params: Optional[Dict], token: Optional[str], timeout: float = 30) -> Dict:
+        """Send a JSON-RPC request."""
         request_id = self._next_id()
 
         payload = {
@@ -73,25 +137,30 @@ class KerioSession:
         }
         if params:
             payload["params"] = params
-        if self.token:
-            payload["token"] = self.token
+        if token:
+            payload["token"] = token
 
         headers = {
             "Accept": "application/json-rpc",
             "Content-Type": "application/json-rpc; charset=UTF-8",
         }
-        if self.token:
-            headers["X-Token"] = self.token
+        if token:
+            headers["X-Token"] = token
 
         response = self.session.post(
             self.base_url,
             json=payload,
             headers=headers,
-            timeout=30
+            timeout=timeout
         )
-        response.raise_for_status()
-
-        result = response.json()
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if not isinstance(result, dict) or "error" not in result:  # An expired session has both
+            response.raise_for_status()
+        if result is None:
+            raise KerioError("The server's answer could not be read")
         if "error" in result:
             error = result["error"]
             raise KerioError(clean_error_message(error.get("message", "Unknown error")), error.get("code", -1))
@@ -110,9 +179,10 @@ class KerioSession:
             }
         }
 
-        result = self.call("Session.login", params)
-        self.token = result.get("token")
-        if self.token:
+        token = self._post("Session.login", params, None).get("token")
+        if token:
+            self.token = token
+            self._login_time = time.monotonic()
             # Fetch user's display name
             try:
                 user_info = self.whoami()
@@ -120,13 +190,14 @@ class KerioSession:
                 self.config.display_name = user_details.get("fullName", "")
             except Exception:
                 pass
-        return self.token is not None
+        return bool(token)
 
-    def logout(self):
-        """End the session."""
+    def logout(self, timeout: float = 30):
+        """End the session for good."""
+        self.closed = True
         if self.token:
             try:
-                self.call("Session.logout")
+                self._post("Session.logout", None, self.token, timeout)
             except Exception:
                 pass
             self.token = None
@@ -158,13 +229,27 @@ class KerioSession:
 
     def download_attachment(self, url: str, filename: str) -> bytes:
         """Download an attachment of a received email. Raises an exception if that fails."""
+        return self.download_file(url, filename)[0]
+
+    def download_file(self, url: str, filename: str) -> tuple[bytes, str]:
+        """Download an attachment. Returns (content, content type), or raises an exception."""
+        try:
+            return self._download(url, filename)
+        except (KerioError, requests.exceptions.HTTPError):
+            current = remove_session_id(url)  # It may be from before logging in again
+            if current == url:
+                raise
+            return self._download(current, filename)
+
+    def _download(self, url: str, filename: str) -> tuple[bytes, str]:
         response = self.session.get(f"https://{self.config.server}{url}",
                                     headers={"X-Token": self.token} if self.token else {}, timeout=60)
         response.raise_for_status()
-        is_page = response.headers.get("Content-Type", "").lower().startswith("text/html")
+        content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        is_page = content_type == "text/html"
         if is_page and not filename.lower().endswith((".html", ".htm")):
             raise KerioError("The server sent a web page instead of the file")
-        return response.content
+        return response.content, content_type
 
     def upload_attachment(self, filename: str, content: bytes, content_type: str = None) -> tuple[Optional[str], Optional[str]]:
         """Upload an attachment file and return the attachment ID.
@@ -192,7 +277,6 @@ class KerioSession:
             headers["X-Token"] = self.token
 
         # Build multipart body manually with proper headers
-        import uuid
         boundary = f"----WebKitFormBoundary{uuid.uuid4().hex[:16]}"
 
         body = []
@@ -252,10 +336,16 @@ class KerioSession:
 
 class KerioError(Exception):
     """Kerio API error."""
+    SESSION_EXPIRED = -32001
+
     def __init__(self, message: str, code: int = -1):
         self.message = message
         self.code = code
         super().__init__(f"Kerio Error {code}: {message}")
+
+
+class MessageError(Exception):
+    """A message that could not be sent or saved."""
 
 
 class KerioConnectionPool:
@@ -267,14 +357,20 @@ class KerioConnectionPool:
 
     def connect(self, account_id: int, config: KerioConfig) -> KerioSession:
         """Create or return existing session."""
+        def login_data(c):
+            return c.server, c.email, c.username, c.password
+
         with self._lock:
-            if account_id in self._sessions:
-                return self._sessions[account_id]
+            old = self._sessions.get(account_id)
+            if old and login_data(old.config) == login_data(config):
+                return old
 
             session = KerioSession(config)
             session.login()
             self._sessions[account_id] = session
-            return session
+        if old:  # The account was changed
+            old.logout()
+        return session
 
     def get_session(self, account_id: int) -> Optional[KerioSession]:
         """Get existing session."""
@@ -298,8 +394,15 @@ class KerioConnectionPool:
             self._sessions.clear()
 
     def close_all(self):
-        """Close all sessions immediately without logout (for fast shutdown)."""
+        """Log out and close all sessions, without waiting long for the servers."""
         with self._lock:
+            threads = [threading.Thread(target=session.logout, args=(3,), daemon=True)
+                       for session in self._sessions.values()]
+            for thread in threads:
+                thread.start()
+            deadline = time.monotonic() + 3
+            for thread in threads:
+                thread.join(max(0, deadline - time.monotonic()))
             for session in self._sessions.values():
                 try:
                     session.session.close()  # Close requests.Session
@@ -321,10 +424,13 @@ class SyncManager:
         self._shutdown = False
         self._change_listeners: Dict[int, bool] = {}  # account_id -> listening
         self._sync_keys: Dict[int, Dict] = {}  # account_id -> syncKey
+        self._draft_jobs: List = []
         self._time_range_forms: Dict[int, tuple] = {}  # account_id -> what its server accepts
 
     def _ui_callback(self, callback: Callable, *args, **kwargs):
         """Execute callback on UI thread if root is available."""
+        if args and args[0] is False:  # The caller failed
+            log.warning("Failed: %s", args[1] if len(args) > 1 else "", stacklevel=2)
         if self._shutdown:
             return
         if self.root and callback:
@@ -353,7 +459,7 @@ class SyncManager:
                     # These have their own modules, and can't hold messages
                     if folder.get("type") in ("FContact", "FCalendar", "FTask", "FNote"):
                         continue
-                    folder_type = self._get_folder_type(folder)
+                    folder_type = self.get_folder_type(folder)
                     self.db.save_folder(
                         account_id=account_id,
                         folder_id=folder.get("id", ""),
@@ -372,7 +478,7 @@ class SyncManager:
 
         self.executor.submit(do_sync)
 
-    def _get_folder_type(self, folder: Dict) -> str:
+    def get_folder_type(self, folder: Dict) -> str:
         """Determine folder type from Kerio folder data."""
         # Kerio provides a 'type' or we can infer from name
         folder_type = folder.get("type", "").lower()
@@ -646,6 +752,7 @@ class SyncManager:
                     "body_type": body_type,
                     "to": to_str,
                     "cc": cc_str,
+                    "bcc": ", ".join(format_recipient(r) for r in msg.get("bcc") or []),
                     "attachments": display_attachments
                 }
 
@@ -736,7 +843,7 @@ class SyncManager:
         """Count the unread messages in a folder, without those from blocked senders among the newest.
 
         is_blocked gets a sender's address. None counts all senders.
-        The callback also gets the server's unread counts of all folders, by folder ID.
+        The callback also gets the server's unread counts of all folders by folder ID, and the folders.
         """
         def do_count():
             try:
@@ -756,11 +863,22 @@ class SyncManager:
                     if is_blocked:
                         count -= sum(1 for m in unread if is_blocked(m["sender_email"]))
                 count = counts[folder_id] = max(0, count)
-                self._ui_callback(callback, True, None, count, counts)
+                self._ui_callback(callback, True, None, count, counts, folders)
             except Exception as e:
                 self._ui_callback(callback, False, str(e))
 
         self.executor.submit(do_count)
+
+    def fetch_newest(self, account_id: int, folder_id: str, callback: Callable):
+        """Get the newest messages of a folder. Calls callback(success, error, messages)."""
+        def do_fetch():
+            try:
+                messages, _ = self._query_message_list(self._get_connected_session(account_id), folder_id, 0, 20)
+                self._ui_callback(callback, True, None, messages)
+            except Exception as e:
+                self._ui_callback(callback, False, str(e))
+
+        self.executor.submit(do_fetch)
 
     def mark_as_read(self, account_id: int, item_id: str, is_read: bool = True,
                      callback: Optional[Callable] = None):
@@ -933,8 +1051,8 @@ class SyncManager:
                      cc: List[str] = None, bcc: List[str] = None,
                      attachments: List[dict] = None,
                      original_id: str = None, is_reply: bool = False, is_forward: bool = False,
-                     callback: Optional[Callable] = None):
-        """Send a new email with optional attachments.
+                     callback: Optional[Callable] = None, draft=None):
+        """Send a new email with optional attachments. Removes its Draft once it is sent.
 
         Security: This function intentionally does NOT request read receipts
         (Disposition-Notification-To header) to protect recipient privacy.
@@ -946,71 +1064,11 @@ class SyncManager:
                     self._ui_callback(callback, False, "Account not connected")
                     return
 
-                # Build recipients - parse "Name <email>" format to extract email
-                def build_recipient(addr):
-                    name, email = parse_email_address(addr)
-                    if name:
-                        return {"name": name, "address": email}
-                    return {"address": email}
-
-                to_list = [build_recipient(addr) for addr in to]
-                cc_list = [build_recipient(addr) for addr in (cc or [])]
-                bcc_list = [build_recipient(addr) for addr in (bcc or [])]
-
-                # Build from field with display name if available
-                from_field = {"address": session.config.email}
-                if session.config.display_name:
-                    from_field["name"] = session.config.display_name
-
-                mail = {
-                    "from": from_field,
-                    "to": to_list,
-                    "subject": subject,
-                    "displayableParts": [{
-                        "contentType": "ctTextHtml",
-                        "content": body
-                    }],
-                    "send": True  # Actually send the email, not just save as draft
-                }
-                if cc_list:
-                    mail["cc"] = cc_list
-                if bcc_list:
-                    mail["bcc"] = bcc_list
-
-                # Upload and add attachments
-                if attachments:
-                    attachment_parts = []
-                    for att in attachments:
-                        content = att.get('content', b'')
-                        if isinstance(content, str):
-                            content = content.encode('utf-8')
-                        name = att.get('name', 'attachment')
-
-                        # Upload attachment first to get an ID
-                        att_id, upload_error = session.upload_attachment(name, content)
-                        if att_id:
-                            attachment_parts.append({
-                                "id": att_id,
-                                "name": name,
-                                "contentType": "application/octet-stream"
-                            })
-                        else:
-                            # Upload failed - report error with details
-                            error_msg = upload_error or "Unknown error"
-                            self._ui_callback(callback, False,
-                                f"Failed to upload attachment: {name}\n{error_msg}")
-                            return
-
-                    if attachment_parts:
-                        mail["attachments"] = attachment_parts
-
-                result = session.call("Mails.create", {"mails": [mail]})
-                # Check for errors in result
-                errors = result.get("errors", [])
-                if errors:
-                    error_msgs = [clean_error_message(e.get("message", str(e))) for e in errors]
-                    self._ui_callback(callback, False, "; ".join(error_msgs))
-                    return
+                mail = self._build_mail(session, to, cc, bcc, subject, body, attachments)
+                mail["send"] = True  # Actually send the email, not just save as draft
+                self._create_mail(session, mail)
+                if draft:
+                    draft.finish()
 
                 # Mark original message as answered/forwarded
                 if original_id and (is_reply or is_forward):
@@ -1030,6 +1088,131 @@ class SyncManager:
                 self._ui_callback(callback, False, str(e))
 
         self.executor.submit(do_send)
+
+    def _build_mail(self, session: KerioSession, to: List[str], cc: Optional[List[str]], bcc: Optional[List[str]],
+                    subject: str, body: str, attachments: Optional[List[dict]]) -> dict:
+        """Create the data of a new message, after uploading its files. Raises an exception if one fails."""
+        def build_recipients(addresses):
+            result = []
+            for address in addresses or []:
+                name, email = parse_email_address(address)
+                result.append({"name": name, "address": email} if name else {"address": email})
+            return result
+
+        from_field = {"address": session.config.email}
+        if session.config.display_name:
+            from_field["name"] = session.config.display_name
+
+        parts = []
+        try:
+            body = self._embed_images(session, body, parts)
+        except Exception as e:
+            raise MessageError("An image in the message could not be included. "
+                               f"Try again, or delete the image.\n{e}") from e
+
+        for att in attachments or []:
+            content = att.get('content', b'')
+            if isinstance(content, str):
+                content = content.encode('utf-8')
+            name = att.get('name', 'attachment')
+            # Files must be uploaded first, to get an ID
+            att_id, error = session.upload_attachment(name, content)
+            if not att_id:
+                raise MessageError(f"Failed to upload attachment: {name}\n{error or 'Unknown error'}")
+            parts.append({"id": att_id, "name": name, "contentType": "application/octet-stream"})
+
+        mail = {
+            "from": from_field,
+            "to": build_recipients(to),
+            "subject": subject,
+            "displayableParts": [{"contentType": "ctTextHtml", "content": body}],
+        }
+        for key, value in (("cc", build_recipients(cc)), ("bcc", build_recipients(bcc)), ("attachments", parts)):
+            if value:
+                mail[key] = value
+        return mail
+
+    def _create_mail(self, session: KerioSession, mail: dict) -> Optional[str]:
+        """Send or save a message. Returns its ID if the server tells, or raises an exception."""
+        result = session.call("Mails.create", {"mails": [mail]})
+        errors = result.get("errors", [])
+        if errors:
+            raise MessageError("; ".join(clean_error_message(e.get("message", str(e))) for e in errors))
+        created = result.get("result") or []
+        return created[0].get("id") if created and isinstance(created[0], dict) else None
+
+    def _get_connected_session(self, account_id: int) -> KerioSession:
+        session = self.pool.get_session(account_id)
+        if not session:
+            raise MessageError("Account not connected")
+        return session
+
+    def run_draft_job(self, job: Callable, callback: Optional[Callable] = None):
+        """Do something with a draft in background. Calls callback(success, error)."""
+        def run():
+            try:
+                job()
+                self._ui_callback(callback, True, None)
+            except Exception as e:
+                self._ui_callback(callback, False, str(e))
+
+        self._draft_jobs = [f for f in self._draft_jobs if not f.done()] + [self.executor.submit(run)]
+
+    def wait_for_drafts(self, timeout: float):
+        """Wait until drafts are saved and removed, before the program ends."""
+        wait_for_futures(self._draft_jobs, timeout)
+
+    def create_draft(self, account_id: int, to: List[str], cc: List[str], bcc: List[str], subject: str, body: str,
+                     attachments: List[dict]) -> Optional[str]:
+        """Save an unfinished message in the Drafts folder, and return its ID. Blocks."""
+        session = self._get_connected_session(account_id)
+        mail = self._build_mail(session, to, cc, bcc, subject, body, attachments)
+        # Not counted as unread, and other programs must not send a read receipt for it
+        mail.update(isSeen=True, isMDNSent=True)
+        folder = next((f for f in self.db.get_folders(account_id) if f["folder_type"] == "drafts"), None)
+        if folder:  # Otherwise the server knows
+            mail["folderId"] = folder["folder_id"]
+        try:
+            return self._create_mail(session, mail)
+        except (KerioError, MessageError):
+            # Maybe because of a half-typed address
+            valid = {key: [r for r in mail.get(key, []) if is_valid_address(r["address"])] for key in ("to", "cc", "bcc")}
+            if all(valid[key] == mail.get(key, []) for key in valid):
+                raise
+            return self._create_mail(session, {**mail, **valid})
+
+    def remove_drafts(self, account_id: int, item_ids: List[str]):
+        """Permanently remove saved copies of a message. Blocks."""
+        self._get_connected_session(account_id).call("Mails.remove", {"ids": item_ids})
+
+    def _embed_images(self, session: KerioSession, body: str, parts: List[dict]) -> str:
+        """Put quoted images into the message, instead of links to them on the server.
+
+        Security: those links contain the ID of the user's session. Returns the new body, and adds
+        the images to parts. Raises an exception if one can't be included.
+        """
+        content_ids = {}
+
+        def embed(match):
+            url = html.unescape(match.group(2))
+            if url not in content_ids:
+                content, content_type = session.download_file(url, "")
+                if not content_type.startswith("image/"):
+                    content_type = "application/octet-stream"
+                name = f"image{len(content_ids) + 1}"
+                image_id, error = session.upload_attachment(name, content, content_type)
+                if not image_id:
+                    raise KerioError(error or "Upload failed")
+                content_ids[url] = f"{uuid.uuid4().hex}@mailbench"
+                parts.append({"id": image_id, "name": name, "contentType": content_type,
+                              "contentId": content_ids[url]})
+            return f"{match.group(1)}cid:{content_ids[url]}"
+
+        server = session.config.server
+        body = embedded_image_pattern(server).sub(embed, body)
+        # Links to files on the server, in case there are others
+        return re.sub(rf'https?://{re.escape(server)}/[^\s"\'<>]*', lambda m: remove_session_id(m.group(0)), body,
+                      flags=re.IGNORECASE)
 
     def start_change_listener(self, account_id: int, callback: Optional[Callable] = None):
         """Start listening for mailbox changes using long-polling.
@@ -1054,6 +1237,9 @@ class SyncManager:
 
                 while self._change_listeners.get(account_id) and not self._shutdown:
                     try:
+                        session = self.pool.get_session(account_id) or session  # Changes with the account
+                        if sync_key is None:
+                            sync_key = session.call("Changes.getSyncKey").get("syncKey")
                         # Long-poll for changes (30 second timeout for efficiency)
                         result = session.call("Changes.get", {
                             "lastSyncKey": sync_key,
@@ -1068,9 +1254,12 @@ class SyncManager:
                             self._ui_callback(callback, account_id, changes)
 
                     except Exception as e:
+                        if not isinstance(e, requests.exceptions.Timeout):  # Normal when nothing changes
+                            log.warning("Change listener: %s", e)
+                        if isinstance(e, KerioError):
+                            sync_key = None  # It may belong to an expired session
                         if not self._shutdown:
                             # Brief pause before retry on error
-                            import time
                             time.sleep(1)
 
             except Exception:
@@ -1543,7 +1732,7 @@ class SyncManager:
                     subscribed = set(mailbox.get("subscribedFolderIds") or [])
                     folders += [f for f in mailbox.get("folders") or [] if f.get("id") in subscribed]
             except Exception as e:
-                print(f"Shared folders not loaded: {e}")
+                log.info(f"Shared folders not loaded: {e}")
 
             found = {}
             for folder in folders:
@@ -1643,7 +1832,7 @@ class SyncManager:
                     continue
                 if not known:
                     self._time_range_forms[account_id] = form
-                    print(f"Calendar time range accepted as {form}")
+                    log.info(f"Calendar time range accepted as {form}")
                 return occurrences
 
         self._run_call(account_id, callback, work, has_result=True)
@@ -2069,17 +2258,17 @@ class SyncManager:
                         ftype = f.get("type", "")
                         subtype = f.get("subType", "")
                         fname = f.get("name", "").lower()
-                        print(f"[GAL] Public folder: {f.get('name')} type={ftype} subtype={subtype}")
+                        log.info(f"[GAL] Public folder: {f.get('name')} type={ftype} subtype={subtype}")
 
                         # Look for GAL contacts folder (subtype FSubGalContacts or type fContact)
                         if subtype == "FSubGalContacts" or (ftype == "FContact" and "gal" in fname):
                             gal_folder_id = f.get("id")
-                            print(f"[GAL] Found GAL folder: {f.get('name')} id={gal_folder_id}")
+                            log.info(f"[GAL] Found GAL folder: {f.get('name')} id={gal_folder_id}")
                             break
                         # Also check for general public contacts folder
                         if ftype == "FContact" and not gal_folder_id:
                             gal_folder_id = f.get("id")
-                            print(f"[GAL] Found public contacts folder: {f.get('name')} id={gal_folder_id}")
+                            log.info(f"[GAL] Found public contacts folder: {f.get('name')} id={gal_folder_id}")
 
                     if gal_folder_id:
                         # Fetch contacts from the GAL folder
@@ -2091,12 +2280,12 @@ class SyncManager:
                             }
                         })
                         users = contacts_result.get("list", [])
-                        print(f"[GAL] Fetched {len(users)} contacts from GAL folder")
+                        log.info(f"[GAL] Fetched {len(users)} contacts from GAL folder")
                     else:
-                        print("[GAL] No GAL folder found in public folders")
+                        log.info("[GAL] No GAL folder found in public folders")
 
                 except Exception as e:
-                    print(f"[GAL] Error fetching GAL: {e}")
+                    log.info(f"[GAL] Error fetching GAL: {e}")
 
                 contacts_data = []
                 for user in users:

@@ -733,6 +733,17 @@ class Database:
                   categories_json, 1 if is_flagged else 0))
             conn.commit()
 
+    def remove_stored_bodies(self):
+        """Remove the email texts that early versions stored here. The server still has them."""
+        with self._get_conn() as conn:
+            if not conn.execute("SELECT 1 FROM messages WHERE body IS NOT NULL OR body_preview IS NOT NULL "
+                                "LIMIT 1").fetchone():
+                return
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("UPDATE messages SET body = NULL, body_preview = NULL")
+            conn.commit()
+            conn.execute("VACUUM")  # So nothing is left in unused parts of the file
+
     def update_message_body(self, message_id, body, body_type='html'):
         """Update message body (for lazy loading)."""
         with self._get_conn() as conn:

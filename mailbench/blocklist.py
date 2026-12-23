@@ -1,10 +1,13 @@
 """Blocklist manager for syncing blocked senders between local DB and Kerio Notes."""
 
 import json
+import logging
 from datetime import datetime
 from typing import Callable, Optional
 
 from PySide6.QtCore import QTimer
+
+log = logging.getLogger(__name__)
 
 
 # Note subject for blocklist storage
@@ -71,7 +74,7 @@ class BlocklistManager:
         def on_folder_found(success, error, folder_id):
             if not success or not folder_id:
                 # Notes folder not found - use local-only mode
-                print(f"Notes folder not found, using local-only blocklist: {error}")
+                log.warning(f"Notes folder not found, using local-only blocklist: {error}")
                 if callback:
                     callback(True, None)
                 return

@@ -3,8 +3,8 @@
 import sys
 import os
 import html
+import logging
 import re
-import tempfile
 import subprocess
 import platform
 from datetime import datetime, date, timedelta
@@ -28,12 +28,12 @@ except ImportError:
 from PySide6.QtCore import (
     Qt, QAbstractListModel, QModelIndex, QSize, Signal, Slot,
     QTimer, QThread, QObject, QSettings, QMetaObject, Q_ARG, QGenericArgument,
-    QEvent, QPoint, QMimeData, QRect, QRectF
+    QEvent, QPoint, QMimeData, QRect, QRectF, QUrl
 )
 from PySide6.QtGui import (
     QFont, QFontMetrics, QPainter, QColor, QPen, QBrush, QAction,
     QStandardItemModel, QStandardItem, QPalette, QIcon, QKeySequence,
-    QShortcut, QPixmap, QDrag
+    QShortcut, QPixmap, QDrag, QDesktopServices
 )
 
 from mailbench.database import Database
@@ -43,8 +43,11 @@ from mailbench.calendar_manager import CalendarManager
 from mailbench.contacts_manager import ContactsManager
 from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
+from mailbench.log import get_log_path, set_up as set_up_log
+from mailbench.new_mail import NewMailPopups
+from mailbench.opened_files import OpenedFiles
 from mailbench import theme
-from mailbench.html_safety import block_remote_images, sanitize_html
+from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
 from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
 from mailbench.version import __version__
@@ -61,6 +64,9 @@ from mailbench.views.widgets import (
 )
 
 
+log = logging.getLogger(__name__)
+
+
 def display_html(body: str, subject: str, allow_images: bool, fold: bool = True) -> tuple[str, bool]:
     """Prepare a received HTML body for display.
 
@@ -74,7 +80,7 @@ def display_html(body: str, subject: str, allow_images: bool, fold: bool = True)
         body = block_remote_images(body)
         blocked = body != original
     if fold:
-        body = with_style(fold_quotes(body, subject))
+        body = with_content_policy(with_style(fold_quotes(body, subject)), allow_images)
     return body, blocked
 
 
@@ -260,8 +266,15 @@ if HAS_WEBENGINE:
     class SafeLinkPage(QWebEnginePage):
         """WebEngine page that intercepts link clicks for safety checks."""
 
+        imageBlocked = Signal()  # By the content policy of the email
+
         def __init__(self, parent=None):
             super().__init__(parent)
+
+        def javaScriptConsoleMessage(self, level, message, line, source):
+            """Notice blocked images. Not printed, as addresses can contain the session ID."""
+            if "Content Security Policy" in message and "image" in message:
+                self.imageBlocked.emit()
 
         def createWindow(self, window_type):
             """Handle target="_blank" links by creating a dummy page to capture URL."""
@@ -948,6 +961,11 @@ class MessageWindow(QMainWindow):
         settings = QSettings("Mailbench", "Mailbench")
         settings.setValue("message_window_geometry", self.saveGeometry())
         event.accept()
+        # Otherwise it stays in memory, with its browser page
+        windows = self.parent()._message_windows
+        if self in windows:
+            windows.remove(self)
+        self.deleteLater()
 
     def confirm_close(self) -> bool:
         """Ask before losing an unsent message. Returns True if closing is fine."""
@@ -989,6 +1007,7 @@ class MessageWindow(QMainWindow):
             self.body_text = QWebEngineView()
             # Use custom page for link safety
             self._body_page = SafeLinkPage(self.body_text)
+            self._body_page.imageBlocked.connect(self._on_image_blocked)
             self.body_text.setPage(self._body_page)
             # Disable JavaScript for security
             self.body_text.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
@@ -1026,6 +1045,11 @@ class MessageWindow(QMainWindow):
             self._images_banner.show_for(self.msg_data.get('sender_email', ''))
         else:
             self._images_banner.hide()
+
+    def _on_image_blocked(self):
+        """Offer to load images that only the browser engine noticed."""
+        if not self._allow_images:
+            self._images_banner.show_for(self.msg_data.get('sender_email', ''))
 
     def _load_images(self):
         """Load remote images for this message only."""
@@ -1174,13 +1198,21 @@ class MailbenchWindow(QMainWindow):
         # Migrate any plaintext passwords to secure keyring storage
         migrated = self.db.migrate_passwords_to_keyring()
         if migrated > 0:
-            print(f"Migrated {migrated} password(s) to secure keyring storage")
+            log.info(f"Migrated {migrated} password(s) to secure keyring storage")
+        try:
+            self.db.remove_stored_bodies()
+        except Exception as e:  # Tried again at the next start
+            log.warning("Stored email texts not removed: %s", e)
+        self._opened_files = OpenedFiles()
         self.kerio_pool = KerioConnectionPool()
         self.sync_manager = SyncManager(self.kerio_pool, self.db, self)
         self.blocklist_manager = BlocklistManager(self.db, self.sync_manager)
         self.contacts_manager = ContactsManager(self.db, self.sync_manager)
         self.calendar_manager = CalendarManager(self.db, self.sync_manager)
         self._junk_folder_id: Optional[str] = None
+        self._popups = NewMailPopups(
+            self, self.sync_manager, self.db.get_setting,
+            lambda sender: self.blocklist_manager.is_blocked(sender)[0], self._open_folder)
 
         # Module state
         self._current_module = 'mail'
@@ -1199,6 +1231,8 @@ class MailbenchWindow(QMainWindow):
         self._blocked_move_ids: set[str] = set()  # Already sent to Junk from this folder
         self._current_message_full_data: Optional[dict] = None
         self._message_windows: list[MessageWindow] = []
+        self._showing_drafts = False
+        self._sync_failed = False  # The status bar says so
 
         self._theme_setting = self.db.get_setting("theme", "System")
         self._dark_mode = self._detect_dark_mode()
@@ -1369,6 +1403,10 @@ class MailbenchWindow(QMainWindow):
 
         # Help menu
         help_menu = menubar.addMenu("&Help")
+
+        log_action = QAction("Show &Log File", self)
+        log_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(get_log_path()))))
+        help_menu.addAction(log_action)
 
         about_action = QAction("&About", self)
         about_action.triggered.connect(self._show_about)
@@ -1583,6 +1621,7 @@ class MailbenchWindow(QMainWindow):
             self._preview_body = QWebEngineView()
             # Use custom page for link safety
             self._preview_page = SafeLinkPage(self._preview_body)
+            self._preview_page.imageBlocked.connect(self._on_image_blocked)
             self._preview_body.setPage(self._preview_page)
             # Disable JavaScript for security
             self._preview_body.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
@@ -2275,6 +2314,7 @@ class MailbenchWindow(QMainWindow):
         # Check folder type to determine if we show recipients (Sent/Drafts)
         folder_type = self.db.get_folder_type(account_id, folder_id)
         show_recipients = folder_type in ('sent', 'drafts', 'outbox')
+        self._showing_drafts = folder_type == 'drafts'
         self._message_delegate.set_show_recipients(show_recipients)
 
         # Clear preview pane and current message state
@@ -2416,7 +2456,12 @@ class MailbenchWindow(QMainWindow):
         account_id = self._current_account_id
         msg_data = self._messages_by_id.get(msg.item_id, {})
 
+        is_draft = self._showing_drafts
+
         def open_window(full_data):
+            if is_draft:
+                self._show_compose(draft={**full_data, 'item_id': msg.item_id, 'subject': msg_data.get('subject', '')})
+                return
             # Show the same images as the preview, where they may have been loaded for this message only
             sender = msg_data.get('sender_email', '')
             allow_images = bool(sender) and self.blocklist_manager.is_trusted_sender(sender)
@@ -2572,6 +2617,12 @@ class MailbenchWindow(QMainWindow):
         if self._current_account_id and not self._skip_auto_mark_read:
             self._pending_read_item_id = item_id
             self._read_timer.start(3000)  # 3 second delay
+
+    def _on_image_blocked(self):
+        """Offer to load images that only the browser engine noticed."""
+        if self._current_body_html and not self._remote_images_allowed:
+            self._images_blocked = True
+            self._images_banner.show_for(self._current_sender_email)
 
     def _load_images_once(self):
         """Load remote images for current message only."""
@@ -2731,7 +2782,7 @@ class MailbenchWindow(QMainWindow):
 
         Returns (is_dangerous, warning_message).
         """
-        _, ext = os.path.splitext(filename.lower())
+        _, ext = os.path.splitext(filename.lower().rstrip(' .'))
 
         # Executable extensions - very dangerous
         executables = {'.exe', '.msi', '.bat', '.cmd', '.com', '.scr', '.pif'}
@@ -2741,6 +2792,8 @@ class MailbenchWindow(QMainWindow):
         office_macros = {'.docm', '.xlsm', '.pptm', '.dotm', '.xltm', '.potm'}
         # Archives that can hide malware
         archives = {'.zip', '.rar', '.7z', '.tar', '.gz', '.iso', '.img'}
+        # Open in the browser, outside of the protections for emails
+        web_pages = {'.html', '.htm', '.xhtml', '.shtml', '.mht', '.mhtml', '.svg', '.svgz'}
         # Other potentially dangerous
         other_risky = {'.jar', '.hta', '.cpl', '.msc', '.lnk', '.reg', '.dll'}
 
@@ -2750,6 +2803,8 @@ class MailbenchWindow(QMainWindow):
             return (True, f"This is a script file ({ext}). Script files can run code on your computer. Only open if you trust the sender and were expecting this file.")
         elif ext in office_macros:
             return (True, f"This Office file ({ext}) may contain macros. Macros can run code on your computer. Only open if you trust the sender.")
+        elif ext in web_pages:
+            return (True, f"This file ({ext}) opens as a web page. Fake login pages are often sent this way. Only open it if you were expecting it, and don't enter a password on it.")
         elif ext in archives:
             return (False, f"This is an archive file ({ext}). Archives can contain hidden executable files. Scan the contents before opening any files inside.")
         elif ext in other_risky:
@@ -2828,10 +2883,7 @@ class MailbenchWindow(QMainWindow):
                 response = requests.get(url, cookies=cookies, headers=headers, verify=True, timeout=60)
                 response.raise_for_status()
 
-                _, ext = os.path.splitext(filename)
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f:
-                    f.write(response.content)
-                    temp_path = f.name
+                temp_path = self._opened_files.add(filename, response.content)
 
                 system = platform.system()
                 if system == "Darwin":
@@ -2880,7 +2932,7 @@ class MailbenchWindow(QMainWindow):
         menu = QMenu(self)
 
         # Open
-        open_action = menu.addAction("Open")
+        open_action = menu.addAction("Edit Draft" if self._showing_drafts else "Open")
         open_action.triggered.connect(lambda: self._on_message_double_clicked(indexes[0]))
 
         menu.addSeparator()
@@ -3096,7 +3148,7 @@ class MailbenchWindow(QMainWindow):
 
     # ==================== Compose (Inline) ====================
 
-    def _show_compose(self, reply_to=None, forward=None, initial_to=None):
+    def _show_compose(self, reply_to=None, forward=None, initial_to=None, draft=None):
         """Show the compose widget inline, replacing the preview pane."""
         from mailbench.views.compose import ComposeWidget
 
@@ -3115,7 +3167,7 @@ class MailbenchWindow(QMainWindow):
         # Create new compose widget
         self._compose_widget = ComposeWidget(
             self, self.db, self.sync_manager, self._current_account_id,
-            reply_to=reply_to, forward=forward, signature=signature,
+            reply_to=reply_to, forward=forward, draft=draft, signature=signature,
             font_size=self.font_size, zoom=self._preview_zoom,
             default_attach_dir=self._get_default_downloads_dir()
         )
@@ -3383,6 +3435,20 @@ class MailbenchWindow(QMainWindow):
 
     # ==================== Unread Mail Badge ====================
 
+    def is_showing_folder(self, account_id: int, folder_id: str) -> bool:
+        """Check if the user is looking at a folder right now."""
+        return (self.isActiveWindow() and self._current_module == 'mail'
+                and (self._current_account_id, self._current_folder_id) == (account_id, folder_id))
+
+    def _open_folder(self, account_id: int, folder_id: str):
+        """Show a mail folder, as if the user clicked on it."""
+        if self._current_module != 'mail':
+            self._module_switcher.set_module('mail')
+            self._on_module_selected('mail')
+        if (self._current_account_id, self._current_folder_id) != (account_id, folder_id):
+            self._folder_panel.select_folder(account_id, folder_id)
+            self._load_messages(account_id, folder_id)
+
     def _get_inbox_id(self, account_id: int) -> Optional[str]:
         """Get an account's inbox. Kept, as the folder table is empty during a sync."""
         if account_id not in self._inbox_ids:
@@ -3400,8 +3466,9 @@ class MailbenchWindow(QMainWindow):
         if not inbox_id or account_id not in self.connected_accounts:
             return
 
-        def on_counted(success, error=None, count=0, folder_counts=None):
+        def on_counted(success, error=None, count=0, folder_counts=None, folders=None):
             if success and check == self._unread_check:
+                self._popups.check(account_id, folders or [])
                 self._module_switcher.set_badge('mail', count)
                 for folder_id, unread in (folder_counts or {}).items():
                     self._folder_panel.update_unread_count(account_id, folder_id, unread)
@@ -3437,9 +3504,11 @@ class MailbenchWindow(QMainWindow):
             if load_token != self.sync_manager.message_load_token:
                 return  # Folder was switched or reloaded meanwhile
             if not success or messages_data is None:
-                if announce:
-                    self._statusbar.showMessage(f"Sync failed: {error}")
+                self._sync_failed = True
+                self._statusbar.showMessage(f"Can't check for new mail: {error}")
                 return
+            recovered = self._sync_failed
+            self._sync_failed = False
             if not messages_data and total_items:
                 return  # Inconsistent response, don't clear the list
 
@@ -3477,7 +3546,7 @@ class MailbenchWindow(QMainWindow):
 
                 if added > 0:
                     self._statusbar.showMessage(f"{added} new message(s)")
-                elif announce:
+                elif announce or recovered:
                     self._show_message_count()
             finally:
                 self._suppress_auto_read = False
@@ -3515,6 +3584,7 @@ class MailbenchWindow(QMainWindow):
         from mailbench.dialogs.dialogs import SettingsDialog
         dialog = SettingsDialog(self, self.db, self)
         dialog.exec()
+        self._popups.apply_setting()  # Also when cancelled, after a test
         self._message_list.setFocus()
 
     def _show_about(self):
@@ -3611,9 +3681,10 @@ class MailbenchWindow(QMainWindow):
         def do_upgrade():
             try:
                 result = subprocess.run(
-                    ["pipx", "upgrade", "--pip-args=--no-cache-dir", "mailbench"],
+                    # Eager, to also get security fixes of the browser engine
+                    ["pipx", "upgrade", "--pip-args=--no-cache-dir --upgrade-strategy=eager", "mailbench"],
                     capture_output=True, text=True,
-                    stdin=subprocess.DEVNULL, timeout=120)
+                    stdin=subprocess.DEVNULL, timeout=600)
                 if result.returncode == 0:
                     self._upgrade_result = (True, "Mailbench has been upgraded.")
                 else:
@@ -3828,7 +3899,7 @@ class MailbenchWindow(QMainWindow):
                     account_id, self._on_junk_folder_ready
                 )
             else:
-                print(f"Blocklist init failed: {error}")
+                log.warning(f"Blocklist init failed: {error}")
 
         # Get user's email to add their domain to allowed list
         account = self.db.get_account(account_id)
@@ -3905,6 +3976,10 @@ class MailbenchWindow(QMainWindow):
         self.releaseKeyboard()
         self.releaseMouse()
 
+        self._popups.close()
+        self.sync_manager.wait_for_drafts(10)
+        self._opened_files.delete()
+
         # Stop change listeners and signal threads to stop
         for account_id in self.connected_accounts:
             self.sync_manager.stop_change_listener(account_id)
@@ -3918,6 +3993,8 @@ class MailbenchWindow(QMainWindow):
 
 def main():
     """Main entry point."""
+    set_up_log()
+    log.info("Mailbench %s started", __version__)
     app = QApplication(sys.argv)
     app.setApplicationName("Mailbench")
     app.setApplicationVersion(__version__)
