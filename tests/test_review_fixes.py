@@ -28,6 +28,7 @@ from mailbench.database import Database
 from mailbench.html_safety import sanitize_html
 from mailbench.kerio_client import KerioConnectionPool, SyncManager
 from mailbench.views.compose import ComposeWidget
+from mailbench.views.widgets import COUNT_ROLE
 
 qapp = QApplication.instance() or QApplication([])
 YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
@@ -408,6 +409,7 @@ class UnreadBadgeTests(WindowTestCase):
         self.window.connected_accounts.add(self.account_id)
         self.inbox = [self.mail("b"), self.mail("a", seen=True)]
         self.tells_unread = True
+        self.work_unread = 7
         self.window.kerio_pool._sessions[self.account_id] = mock.Mock(call=self.call)
         for folder_id, name in (("in", "INBOX"), ("work", "Work")):
             self.window.db.save_folder(self.account_id, folder_id, name,
@@ -422,7 +424,7 @@ class UnreadBadgeTests(WindowTestCase):
             inbox = {"id": "in", "name": "INBOX"}
             if self.tells_unread:
                 inbox["messageUnread"] = sum(not m["isSeen"] for m in self.inbox)
-            return {"list": [{"id": "work", "name": "Work", "messageUnread": 7}, inbox]}
+            return {"list": [{"id": "work", "name": "Work", "messageUnread": self.work_unread}, inbox]}
         if method == "Mails.set":
             for change in params["mails"]:
                 next(m for m in self.inbox if m["id"] == change["id"])["isSeen"] = change["isSeen"]
@@ -468,6 +470,27 @@ class UnreadBadgeTests(WindowTestCase):
         self.expect("2")
         self.button.click()
         self.assertEqual(self.button._badge, "2")
+
+    def test_new_mail_in_another_folder(self):
+        def shown(folder_id):
+            return self.window._folder_panel._folder_items[f"{self.account_id}:{folder_id}"].data(COUNT_ROLE)
+
+        self.open_folder("in")
+        self.work_unread = 0
+        self.window._load_folders(self.account_id)
+        wait(lambda: self.window._folder_panel._folder_items and shown("work") == 0)
+        self.assertEqual((shown("in"), shown("work")), (1, 0))
+        self.work_unread = 1
+        self.window._auto_check_mail()
+        wait(lambda: shown("work") == 1)
+        self.assertEqual((shown("in"), shown("work")), (1, 1))
+        self.assertEqual(self.button._badge, "1")  # Only counts the inbox
+        # Loading the folders again keeps it
+        items = self.window._folder_panel._folder_items
+        before = items[f"{self.account_id}:work"]
+        self.window._load_folders(self.account_id)
+        wait(lambda: items.get(f"{self.account_id}:work") not in (None, before))
+        self.assertEqual(shown("work"), 1)
 
     def test_old_unread_messages_count(self):
         self.inbox = [self.mail(str(i), seen=i < 150) for i in range(153)]

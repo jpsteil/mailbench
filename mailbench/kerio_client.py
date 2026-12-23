@@ -360,7 +360,7 @@ class SyncManager:
                         name=folder.get("name", ""),
                         parent_id=folder.get("parentId"),
                         folder_type=folder_type,
-                        unread_count=folder.get("unreadCount", 0),
+                        unread_count=folder.get("messageUnread") or 0,
                         total_count=folder.get("messageCount", 0)
                     )
 
@@ -736,6 +736,7 @@ class SyncManager:
         """Count the unread messages in a folder, without those from blocked senders among the newest.
 
         is_blocked gets a sender's address. None counts all senders.
+        The callback also gets the server's unread counts of all folders, by folder ID.
         """
         def do_count():
             try:
@@ -745,7 +746,8 @@ class SyncManager:
                     return
 
                 folders = session.call("Folders.get").get("list", [])
-                count = next((f.get("messageUnread") for f in folders if f.get("id") == folder_id), None)
+                counts = {f["id"]: f["messageUnread"] for f in folders if f.get("messageUnread") is not None}
+                count = counts.get(folder_id)
                 if count is None or (count and is_blocked):
                     newest, _ = self._query_message_list(session, folder_id, 0, self.FIRST_PAGE_SIZE)
                     unread = [m for m in newest if not m["is_read"]]
@@ -753,7 +755,8 @@ class SyncManager:
                         count = len(unread)
                     if is_blocked:
                         count -= sum(1 for m in unread if is_blocked(m["sender_email"]))
-                self._ui_callback(callback, True, None, max(0, count))
+                count = counts[folder_id] = max(0, count)
+                self._ui_callback(callback, True, None, count, counts)
             except Exception as e:
                 self._ui_callback(callback, False, str(e))
 

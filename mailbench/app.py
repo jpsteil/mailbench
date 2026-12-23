@@ -3392,7 +3392,7 @@ class MailbenchWindow(QMainWindow):
         return self._inbox_ids.get(account_id)
 
     def _update_unread_badge(self, *_):
-        """Show how many messages in the current account's inbox are unread."""
+        """Show how many messages are unread, in each folder and on the mail icon for the inbox."""
         account_id = self._current_account_id
         self._unread_check += 1
         check = self._unread_check
@@ -3400,9 +3400,11 @@ class MailbenchWindow(QMainWindow):
         if not inbox_id or account_id not in self.connected_accounts:
             return
 
-        def on_counted(success, error=None, count=0):
+        def on_counted(success, error=None, count=0, folder_counts=None):
             if success and check == self._unread_check:
                 self._module_switcher.set_badge('mail', count)
+                for folder_id, unread in (folder_counts or {}).items():
+                    self._folder_panel.update_unread_count(account_id, folder_id, unread)
 
         # Messages from blocked senders go to Junk
         is_blocked = (lambda sender: self.blocklist_manager.is_blocked(sender)[0]) if self._junk_folder_id else None

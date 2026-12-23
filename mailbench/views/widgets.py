@@ -154,10 +154,19 @@ class SideDelegate(QStyledItemDelegate):
 
         if count:
             text = f"{count:,}"
-            painter.setFont(theme.scaled_font(option.font, -1, bold=True))
-            painter.setPen(QColor(theme.ACCENT_TEXT))
-            painter.drawText(area, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
-            area.setRight(area.right() - painter.fontMetrics().horizontalAdvance(text) - 8)
+            painter.setFont(theme.scaled_font(option.font, -2, bold=True))
+            # A circle, or wider for more digits
+            metrics = painter.fontMetrics()
+            height = metrics.height() + 2
+            width = max(height, metrics.horizontalAdvance(text) + 12)
+            badge = QRectF(area.right() - width + 1, area.center().y() - height / 2 + 0.5, width, height)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.ACCENT))
+            painter.drawRoundedRect(badge, height / 2, height / 2)
+            painter.setPen(QColor("white"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+            area.setRight(area.right() - width - 8)
 
         if is_folder:
             font = theme.scaled_font(option.font, 0, bold=bool(count))
