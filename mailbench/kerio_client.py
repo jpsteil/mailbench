@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -13,7 +14,7 @@ from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, unquote, urljoin
 import re
 import requests
 
@@ -48,6 +49,40 @@ def remove_session_id(url: str) -> str:
     return re.sub(r'(?<=[?&;])sid=[^&#]*(?:&amp;|&)?', '', url).rstrip('?&')
 
 
+def source_path(item_id: str) -> str:
+    """Get the address of the original text of an email, without the server. Kerio's own client uses it too."""
+    match = re.match(r'keriostorage://(mail/([^/]+)/([^/]+)/.+)', item_id)
+    if not match:
+        raise KerioError("This message has no headers on the server")
+    path, domain, user = match.groups()
+    if user == ".public":
+        user = "#public"
+    return f"/webmail/api/download/source/{path}?target-user={quote(f'{user}@{domain}', safe='')}"
+
+
+_IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
+                     "image/bmp": ".bmp", "image/webp": ".webp", "image/svg+xml": ".svg", "image/tiff": ".tif",
+                     "image/x-icon": ".ico", "image/vnd.microsoft.icon": ".ico"}
+
+
+def image_name(url: str, content_type: str, used: set) -> str:
+    """Get a file name for a quoted image from its address, and add it to the used ones.
+
+    It needs an extension, as some programs list the image as a file, and could not open it otherwise.
+    """
+    name = unquote(url.split("?")[0].rsplit("/", 1)[-1])
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", name).strip(" .") or "image"
+    base, extension = os.path.splitext(name)
+    if not re.fullmatch(r'\.[A-Za-z0-9]{2,5}', extension):  # Like the end of "Logo v1.2 final"
+        base, extension = name, _IMAGE_EXTENSIONS.get(content_type, "")
+    name, number = base + extension, 1
+    while name.lower() in used:
+        number += 1
+        name = f"{base} ({number}){extension}"
+    used.add(name.lower())
+    return name
+
+
 def embedded_image_pattern(server: str) -> re.Pattern:
     """Get a pattern for the images in an HTML body that are attachments on the server.
 
@@ -73,6 +108,7 @@ class KerioSession:
 
     _FRESH_SECONDS = 10  # A session can't have expired this soon
     _RETRY_LOGIN_SECONDS = 300
+    _MAX_HEADERS_SIZE = 1_000_000
 
     def __init__(self, config: KerioConfig):
         self.config = config
@@ -240,6 +276,41 @@ class KerioSession:
             if current == url:
                 raise
             return self._download(current, filename)
+
+    def get_message_headers(self, item_id: str) -> str:
+        """Get all headers of an email as they came. Raises an exception if that fails."""
+        path = source_path(item_id)
+        token = self.token
+        try:
+            return self._read_headers(path)
+        except (KerioError, requests.exceptions.HTTPError):
+            # Maybe the session expired
+            if not token or self.closed or not self._renew(token):
+                raise
+        return self._read_headers(path)
+
+    def _read_headers(self, path: str) -> str:
+        """Read an email up to the empty line after its headers, as the rest can be large."""
+        with self.session.get(f"https://{self.config.server}{path}",
+                              headers={"X-Token": self.token} if self.token else {}, timeout=30,
+                              stream=True) as response:
+            response.raise_for_status()
+            if not response.headers.get("Content-Type", "").lower().startswith("text/plain"):
+                raise KerioError("The server did not send the message")
+            content = b""
+            for chunk in response.iter_content(16384):
+                content += chunk
+                end = re.search(rb'\r?\n\r?\n', content)
+                if end:
+                    content = content[:end.start()]
+                    break
+                if len(content) > self._MAX_HEADERS_SIZE:
+                    break
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = content.decode("latin-1")
+        return text.replace("\r\n", "\n").strip("\n")
 
     def _download(self, url: str, filename: str) -> tuple[bytes, str]:
         response = self.session.get(f"https://{self.config.server}{url}",
@@ -763,6 +834,21 @@ class SyncManager:
 
         self.executor.submit(do_fetch)
 
+    def fetch_message_headers(self, account_id: int, item_id: str, callback: Callable):
+        """Get all headers of an email. Calls callback(success, headers, error)."""
+        def do_fetch():
+            try:
+                session = self.pool.get_session(account_id)
+                if not session:
+                    raise KerioError("Account not connected")
+                headers = session.get_message_headers(item_id)
+            except Exception as e:
+                self._ui_callback(callback, False, str(e) or type(e).__name__, None)
+            else:
+                self._ui_callback(callback, True, headers, None)
+
+        self.executor.submit(do_fetch)
+
     def fetch_attachments(self, account_id: int, files: List[dict], on_file: Callable, on_done: Callable,
                           should_stop: Callable):
         """Download attachments one after another, to leave the other workers for the rest.
@@ -1192,6 +1278,7 @@ class SyncManager:
         the images to parts. Raises an exception if one can't be included.
         """
         content_ids = {}
+        names = set()
 
         def embed(match):
             url = html.unescape(match.group(2))
@@ -1199,7 +1286,7 @@ class SyncManager:
                 content, content_type = session.download_file(url, "")
                 if not content_type.startswith("image/"):
                     content_type = "application/octet-stream"
-                name = f"image{len(content_ids) + 1}"
+                name = image_name(url, content_type, names)
                 image_id, error = session.upload_attachment(name, content, content_type)
                 if not image_id:
                     raise KerioError(error or "Upload failed")

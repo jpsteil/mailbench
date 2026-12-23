@@ -434,9 +434,12 @@ class ButtonRow(QWidget):
 
 
 class MessageHeader(QWidget):
-    """The actions, subject, sender and recipients above an email. The last action is to delete it."""
+    """The actions, subject, sender and recipients above an email. The last action is to delete it.
 
-    def __init__(self, actions: list[QAction], parent=None):
+    headers_action gets an icon at the far right.
+    """
+
+    def __init__(self, actions: list[QAction], headers_action: QAction, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 4)
@@ -444,7 +447,12 @@ class MessageHeader(QWidget):
 
         # Near the message list, and always in the same place
         self.buttons = ButtonRow(actions)
-        layout.addWidget(self.buttons)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self.buttons, 1)
+        self.headers_button = icon_button(headers_action)
+        row.addWidget(self.headers_button)
+        layout.addLayout(row)
 
         self.subject = QLabel()
         self.subject.setTextFormat(Qt.TextFormat.PlainText)

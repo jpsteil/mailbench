@@ -27,7 +27,7 @@ from shiboken6 import isValid
 
 from mailbench import theme
 from mailbench.drafts import Draft
-from mailbench.html_safety import sanitize_html
+from mailbench.html_safety import clean_for_quote, sanitize_html
 from mailbench.icons import set_icon
 from mailbench.views.widgets import AttachmentArea, ElidedLabel, create_attachment_card, update_web_view
 
@@ -1381,7 +1381,7 @@ class ComposeWidget(QWidget):
         # Preserve HTML body or convert plain text to HTML
         if body_type == 'html':
             # Strip outer html/body tags but keep the content
-            body_html = sanitize_html(orig_body)
+            body_html = clean_for_quote(orig_body)
             # Remove doctype, html, head, body tags but keep content
             body_html = re.sub(r'<!DOCTYPE[^>]*>', '', body_html, flags=re.IGNORECASE)
             body_html = re.sub(r'<html[^>]*>', '', body_html, flags=re.IGNORECASE)
@@ -1465,7 +1465,7 @@ class ComposeWidget(QWidget):
         # Preserve HTML body or convert plain text to HTML
         if body_type == 'html':
             # Strip outer html/body tags but keep the content
-            body_html = sanitize_html(body)
+            body_html = clean_for_quote(body)
             # Remove doctype, html, head, body tags but keep content
             body_html = re.sub(r'<!DOCTYPE[^>]*>', '', body_html, flags=re.IGNORECASE)
             body_html = re.sub(r'<html[^>]*>', '', body_html, flags=re.IGNORECASE)

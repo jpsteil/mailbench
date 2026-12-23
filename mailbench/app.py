@@ -49,6 +49,7 @@ from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import theme, windows_taskbar
+from mailbench.dialogs.headers_dialog import HeadersDialog
 from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
 from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
@@ -981,6 +982,9 @@ class MessageWindow(QMainWindow):
             set_icon(action, icon)
             action.triggered.connect(handler)
             actions.append(action)
+        headers_action = QAction("Show Headers", self)
+        set_icon(headers_action, "headers")
+        headers_action.triggered.connect(self._show_headers)
 
         # Use stacked widget to switch between message view and compose
         self._stack = QStackedWidget()
@@ -992,7 +996,7 @@ class MessageWindow(QMainWindow):
         layout.setContentsMargins(18, 14, 14, 6)
 
         subject = self.msg_data.get('subject', '(No Subject)')
-        self._header = MessageHeader(actions)
+        self._header = MessageHeader(actions, headers_action)
         self._header.set_message(self.msg_data.get('sender_name', ''), self.msg_data.get('sender_email', ''),
                                  subject, self.msg_data.get('date_received', ''))
         self._header.recipients.set_recipients(self.full_data.get('to', ''), self.full_data.get('cc', ''))
@@ -1160,6 +1164,10 @@ class MessageWindow(QMainWindow):
             'attachments': self.full_data.get('attachments', [])
         }
         self._show_compose(forward=forward_data)
+
+    def _show_headers(self):
+        """Show all headers of the message."""
+        self.parent().show_headers(self.account_id, self.msg_data.get('item_id'), self.msg_data.get('subject', ''), self)
 
     def _delete(self):
         """Delete the message."""
@@ -1436,6 +1444,7 @@ class MailbenchWindow(QMainWindow):
         self._reply_all_action = create("reply_all", "Reply All", "Reply to all (A or Ctrl+Shift+R)", self._reply_all)
         self._forward_action = create("forward", "Forward", "Forward message (F or Ctrl+Shift+F)", self._forward)
         self._delete_action = create("delete", "Delete", "Delete selected messages (Delete)", self._delete_messages)
+        self._headers_action = create("headers", "Show Headers", "Show headers", self._show_current_headers)
 
         # Initially disable message actions (no message selected)
         self._update_message_actions(False)
@@ -1446,6 +1455,7 @@ class MailbenchWindow(QMainWindow):
         self._reply_all_action.setEnabled(enabled)
         self._forward_action.setEnabled(enabled)
         self._delete_action.setEnabled(enabled)
+        self._headers_action.setEnabled(enabled)
 
     def _create_main_layout(self):
         """Create the main layout with module switcher and content area."""
@@ -1613,7 +1623,8 @@ class MailbenchWindow(QMainWindow):
         preview_layout.setSpacing(6)
 
         self._preview_header = MessageHeader(
-            [self._reply_action, self._reply_all_action, self._forward_action, self._delete_action])
+            [self._reply_action, self._reply_all_action, self._forward_action, self._delete_action],
+            self._headers_action)
         preview_layout.addWidget(self._preview_header)
 
         # Images blocked banner (hidden by default)
@@ -3060,6 +3071,11 @@ class MailbenchWindow(QMainWindow):
                     lambda: self._block_sender(domain, is_domain=True)
                 )
 
+        if msg and len(indexes) == 1:
+            headers_action = menu.addAction("Show Headers")
+            headers_action.triggered.connect(
+                lambda: self.show_headers(self._current_account_id, msg.item_id, msg.subject, self))
+
         menu.addSeparator()
 
         # Delete
@@ -3069,6 +3085,19 @@ class MailbenchWindow(QMainWindow):
         delete_action.triggered.connect(self._delete_messages)
 
         menu.exec_(self._message_list.mapToGlobal(position))
+
+    def _show_current_headers(self):
+        """Show all headers of the message in the preview."""
+        msg_data = self._messages_by_id.get(self._current_message_id, {})
+        self.show_headers(self._current_account_id, self._current_message_id, msg_data.get('subject', ''), self)
+
+    def show_headers(self, account_id: int, item_id: str, subject: str, window: QWidget):
+        """Open a window with all headers of a message."""
+        if not account_id or not item_id:
+            return
+        dialog = HeadersDialog(window, subject)
+        dialog.show()
+        self.sync_manager.fetch_message_headers(account_id, item_id, dialog.show_result)
 
     def _on_folder_context_menu(self, position: QPoint, account_id: int, folder_id: str, folder_name: str):
         """Show context menu for folder."""

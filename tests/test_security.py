@@ -12,8 +12,8 @@ import shiboken6
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from mailbench import app as app_module
-from mailbench.html_safety import sanitize_html
-from mailbench.kerio_client import KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager
+from mailbench.html_safety import clean_for_quote, sanitize_html
+from mailbench.kerio_client import KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager, image_name
 from tests.test_review_fixes import WindowTestCase, destroy, qapp, spin, tearDownModule, wait  # noqa: F401
 
 IMAGE = "https://mail.x/webmail/api/download/attachment/x.com/me/1/logo?version=2&sid=SECRET"
@@ -160,6 +160,8 @@ class SentMailTests(unittest.TestCase):
         self.assertEqual((part["id"], part["contentType"]), ("up1", "image/png"))
         self.assertEqual(content.count(f'cid:{part["contentId"]}'), 4)
         self.assertIn(b"PNG", server.uploads[0])
+        self.assertIn(b'filename="logo.png"', server.uploads[0])
+        self.assertEqual(mail["attachments"][0]["name"], "logo.png")
 
     def test_image_from_an_older_session(self):
         result, mail, _ = self.send(f'<img src="{IMAGE.replace("SECRET", "OLD")}">')
@@ -174,6 +176,61 @@ class SentMailTests(unittest.TestCase):
         self.assertFalse(result[0])
         self.assertIn("could not be included", result[1])
         self.assertIsNone(mail)
+
+
+class QuotedCommentTests(WindowTestCase):
+    def test_only_hidden_parts_are_removed(self):
+        for source, expected in (
+            ('a<!--[if gte vml 1]><v:shape><v:imagedata src="x"/></v:shape><![endif]--><![if !vml]><img src="y"><![endif]>b',
+             'a<img src="y">b'),
+            ("<!--[if !mso]><!--><p>Seen</p><!--<![endif]-->", "<p>Seen</p>"),
+            ("a<!-->b<!--->c<!-- x --!>d<!-- never closed", "abcd"),
+            ('<img alt="<!--"><p title=\'-->\'>Text</p>', '<img alt="<!--"><p title=\'-->\'>Text</p>'),
+            ("<style><!-- p {} </style><p>Text</p>", "<p>Text</p>"),
+            ("1 < 2 &lt;!-- <p>Text</p>", "1 < 2 &lt;!-- <p>Text</p>"),
+            ("<scr<!-- -->ipt>alert(1)</scr<!-- -->ipt>", ""),
+            ("", ""),
+        ):
+            self.assertEqual(clean_for_quote(source), expected)
+
+    def test_hidden_images_are_not_sent(self):
+        """Outlook emails have the logo of a signature twice, and one of them is only for Outlook."""
+        address = "https://mail.x/webmail/api/download/attachment/x.com/me/1/0-%d/image00%d.png?version=1&amp;sid=SECRET"
+        shot, spare, logo = (address % (n, n) for n in (1, 2, 3))
+        original = {"from_name": "A", "from_email": "a@x.com", "subject": "s", "date": "", "to": "", "body_type": "html",
+                    "allow_remote_images": False, "attachments": [], "reply_all": False,
+                    "body": f'<html><body><p>Hi</p><img src="{shot}"><p><!--[if gte vml 1]><v:shape id="a">'
+                            f'<v:imagedata src="{spare}" o:title=""/></v:shape><![endif]--><![if !vml]>'
+                            f'<img src="{logo}"><![endif]>Ann</p></body></html>'}
+        for kind in ("reply_to", "forward"):
+            widget = self.compose(**{kind: original})
+            server = FakeServer()
+            session = server.session()
+            session.login()
+            mail = self.window.sync_manager._build_mail(session, ["a@x.com"], None, None, "s",
+                                                        widget.body_edit.toHtmlSync(), None)
+            self.assertEqual([part["name"] for part in mail["attachments"]], ["image001.png", "image003.png"], kind)
+            content = mail["displayableParts"][0]["content"]
+            self.assertIn("Ann", content)
+            self.assertEqual(content.count("cid:"), 2)
+
+
+class ImageNameTests(unittest.TestCase):
+    def test_names(self):
+        path = "/webmail/api/download/attachment/x.com/me/1/0-4/"
+        used = set()
+        for name, content_type, expected in (
+            ("image002.png?version=1&sid=S", "image/png", "image002.png"),
+            ("image002.png?version=2", "image/png", "image002 (2).png"),  # Another one, from an older quote
+            ("IMAGE002.PNG", "image/png", "IMAGE002 (3).PNG"),
+            ("Our%20logo%20%C3%A9.jpg", "image/jpeg", "Our logo \u00e9.jpg"),
+            ("logo", "image/png", "logo.png"),
+            ("Logo%20v1.2%20final", "image/gif", "Logo v1.2 final.gif"),
+            ("", "image/png", "image.png"),
+            ("..%2F..%2Fa%0D%0Ab.png", "image/png", "_.._a__b.png"),
+            ("thing", "application/octet-stream", "thing"),
+        ):
+            self.assertEqual(image_name(path + name, content_type, used), expected)
 
 
 class RemoteImageTests(WindowTestCase):

@@ -76,6 +76,26 @@ def sanitize_html(html: str) -> str:
     return html_module.escape(html) if html else html
 
 
+# A tag, to leave alone what is in its attributes, or a comment as browsers see it. Then the markers around
+# parts that Outlook ignores and others show.
+_TAG_OR_COMMENT = re.compile(
+    r"""(<[a-z/](?:[^<>"']|"[^"]*"|'[^']*')*>)|<!--(?:-?>|.*?(?:--!?>|\Z))|<!\[(?:if\b[^>]*|endif)\]>""",
+    re.IGNORECASE | re.DOTALL)
+
+
+def clean_for_quote(html: str) -> str:
+    """Sanitize the HTML of an email, and remove its hidden comments, to quote it in another one.
+
+    Outlook puts second copies of images in comments. These would be sent along, and listed as attachments.
+    """
+    html = sanitize_html(html)
+    if not html:
+        return html
+    cleaned = _TAG_OR_COMMENT.sub(lambda match: match.group(1) or "", html)
+    # Removing a comment can put a new tag together
+    return cleaned if cleaned == html else sanitize_html(cleaned)
+
+
 def _sanitize_once(html: str) -> str:
 
     # Remove dangerous tags completely (including contents for script/style)
