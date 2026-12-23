@@ -5,13 +5,15 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTreeView, QListView,
+    QWidget, QVBoxLayout, QHBoxLayout, QListView,
     QLineEdit, QPushButton, QFrame, QAbstractItemView, QLabel, QMenu
 )
-from PySide6.QtGui import QStandardItemModel, QStandardItem, QIcon, QFont, QPalette, QAction
-from PySide6.QtWidgets import QStyle, QApplication
+from PySide6.QtGui import QStandardItemModel, QStandardItem
+from PySide6.QtWidgets import QApplication
 
+from mailbench import theme
 from mailbench.models.contact_model import ContactListModel, ContactDelegate
+from mailbench.views.widgets import ICON_ROLE, SideTree, style_search
 
 
 class ContactsPanel(QWidget):
@@ -40,62 +42,39 @@ class ContactsPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Left pane - Folder tree (match FolderPanel styling)
+        # Left pane - Folder tree
+        side = theme.make_panel(QWidget(), "sidePanel")
+        side.setFixedWidth(230)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(6, 10, 0, 6)
+        side_layout.setSpacing(8)
+        new_btn = theme.make_primary(QPushButton("+ New Contact"))
+        new_btn.clicked.connect(self.newContactRequested.emit)
+        new_row = QHBoxLayout()
+        new_row.setContentsMargins(4, 0, 10, 0)
+        new_row.addWidget(new_btn)
+        side_layout.addLayout(new_row)
         self._folder_model = QStandardItemModel()
-        self._folder_tree = QTreeView()
+        self._folder_tree = SideTree()
         self._folder_tree.setModel(self._folder_model)
-        self._folder_tree.setHeaderHidden(True)
-        self._folder_tree.setRootIsDecorated(True)
-        self._folder_tree.setIndentation(16)
-        self._folder_tree.setFrameShape(QFrame.Shape.NoFrame)
-        self._folder_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._folder_tree.clicked.connect(self._on_folder_clicked)
-        self._folder_tree.setMinimumWidth(150)
-        self._folder_tree.setMaximumWidth(250)
-
-        # Match FolderPanel palette (white background, black text)
-        palette = self._folder_tree.palette()
-        palette.setColor(QPalette.ColorRole.Base, Qt.GlobalColor.white)
-        palette.setColor(QPalette.ColorRole.Text, Qt.GlobalColor.black)
-        self._folder_tree.setPalette(palette)
-
-        # Use app font
-        self._folder_tree.setFont(QApplication.font())
-
-        # Match FolderPanel item spacing
-        self._folder_tree.setStyleSheet("""
-            QTreeView::item {
-                padding: 4px 0px;
-            }
-        """)
-        layout.addWidget(self._folder_tree)
+        side_layout.addWidget(self._folder_tree, 1)
+        layout.addWidget(side)
 
         # Right pane - Search + Contact list
-        right_widget = QWidget()
+        right_widget = theme.make_panel(QWidget(), "contentPanel")
         right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-
-        # Toolbar with search and new contact button
-        toolbar = QWidget()
-        toolbar.setStyleSheet("background-color: #f5f5f5; border-bottom: 1px solid #d0d0d0;")
-        toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(8, 4, 8, 4)
-        toolbar_layout.setSpacing(8)
+        right_layout.setContentsMargins(0, 10, 0, 0)
+        right_layout.setSpacing(8)
 
         # Search box
         self._search_entry = QLineEdit()
-        self._search_entry.setPlaceholderText("Search contacts...")
         self._search_entry.textChanged.connect(self._on_search_changed)
-        self._search_entry.setClearButtonEnabled(True)
-        toolbar_layout.addWidget(self._search_entry, 1)
-
-        # New Contact button
-        new_btn = QPushButton("+ New Contact")
-        new_btn.clicked.connect(self.newContactRequested.emit)
-        toolbar_layout.addWidget(new_btn)
-
-        right_layout.addWidget(toolbar)
+        style_search(self._search_entry, "Search contacts")
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(10, 0, 10, 0)
+        search_row.addWidget(self._search_entry)
+        right_layout.addLayout(search_row)
 
         # Contact list
         self._contact_model = ContactListModel()
@@ -104,7 +83,8 @@ class ContactsPanel(QWidget):
         self._contact_list.setModel(self._contact_model)
         self._contact_list.setItemDelegate(self._contact_delegate)
         self._contact_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._contact_list.setSpacing(1)
+        self._contact_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._contact_list.setMouseTracking(True)
         self._contact_list.setFrameShape(QFrame.Shape.NoFrame)
         self._contact_list.clicked.connect(self._on_contact_clicked)
         self._contact_list.doubleClicked.connect(self._on_contact_double_clicked)
@@ -115,7 +95,7 @@ class ContactsPanel(QWidget):
         # Empty state label (hidden by default)
         self._empty_label = QLabel("No contacts")
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_label.setStyleSheet("color: gray; font-size: 14pt;")
+        theme.set_role(self._empty_label, "muted")
         self._empty_label.hide()
         right_layout.addWidget(self._empty_label)
 
@@ -133,25 +113,20 @@ class ContactsPanel(QWidget):
         account_item = QStandardItem(email or "Contacts")
         account_item.setData(("account", account_id), Qt.ItemDataRole.UserRole)
         account_item.setSelectable(False)
-        font = account_item.font()
-        font.setBold(True)
-        account_item.setFont(font)
         self._folder_model.invisibleRootItem().appendRow(account_item)
         self._folder_tree.expand(self._folder_model.indexFromItem(account_item))
 
         # Add "All Contacts" virtual folder
         all_item = QStandardItem("All Contacts")
         all_item.setData(("folder", account_id, "__all__", "All Contacts"), Qt.ItemDataRole.UserRole)
-        all_item.setIcon(QIcon.fromTheme("contact-new",
-            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)))
+        all_item.setData("contact", ICON_ROLE)
         account_item.appendRow(all_item)
         self._folder_items["__all__"] = all_item
 
         # Add "Global Address List" virtual folder (server users)
         gal_item = QStandardItem("Global Address List")
         gal_item.setData(("folder", account_id, "__company__", "Global Address List"), Qt.ItemDataRole.UserRole)
-        gal_item.setIcon(QIcon.fromTheme("system-users",
-            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)))
+        gal_item.setData("people", ICON_ROLE)
         account_item.appendRow(gal_item)
         self._folder_items["__company__"] = gal_item
 
@@ -173,8 +148,7 @@ class ContactsPanel(QWidget):
 
         item = QStandardItem(name)
         item.setData(("folder", self._current_account_id, folder_id, name), Qt.ItemDataRole.UserRole)
-        item.setIcon(QIcon.fromTheme("x-office-address-book",
-            QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)))
+        item.setData("folder", ICON_ROLE)
         account_item.appendRow(item)
         self._folder_items[key] = item
 

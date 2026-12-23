@@ -9,9 +9,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout
 )
 
+from mailbench import theme
 from mailbench.folder_items import NOTE_COLORS, Note
 from mailbench.views.items_view import ItemDialog, ItemsView
 from mailbench.views.tasks_view import format_day
+from mailbench.views.widgets import style_search
 
 CARD_SIZE = QSize(230, 170)
 
@@ -28,13 +30,13 @@ class NoteDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        painter.setPen(QPen(QColor("#1a73e8"), 2) if selected else QPen(QColor("#c8c8c8"), 1))
-        painter.setBrush(QColor(NOTE_COLORS.get(note.color, NOTE_COLORS["White"])))
-        painter.drawRoundedRect(card, 5, 5)
+        painter.setPen(QPen(QColor(theme.ACCENT), 2) if selected else QPen(QColor(theme.LINE), 1))
+        painter.setBrush(QColor(theme.note_color(note.color)))
+        painter.drawRoundedRect(card, 8, 8)
 
         inner = card.adjusted(10, 8, -10, -8)
         line = painter.fontMetrics().height()
-        painter.setPen(QColor("#202124"))
+        painter.setPen(QColor(theme.TEXT))
         wrap = QTextOption()
         wrap.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         # Only whole lines, above the date
@@ -44,7 +46,7 @@ class NoteDelegate(QStyledItemDelegate):
         painter.drawText(area, note.text[:1000].strip() or "(Empty)", wrap)
         painter.setClipping(False)
         if note.modified:
-            painter.setPen(QColor("#5f6368"))
+            painter.setPen(QColor(theme.MUTED))
             painter.drawText(inner, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
                              format_day(note.modified.date()))
         painter.restore()
@@ -62,9 +64,9 @@ class NoteDialog(ItemDialog):
         self._text_edit = QPlainTextEdit()
         form.addRow(self._text_edit)
         self._color_combo = QComboBox()
-        for color, code in NOTE_COLORS.items():
+        for color in NOTE_COLORS:
             pixmap = QPixmap(14, 14)
-            pixmap.fill(QColor(code))
+            pixmap.fill(QColor(theme.note_color(color)))
             self._color_combo.addItem(QIcon(pixmap), color, color)
         self._color_combo.currentIndexChanged.connect(self._show_color)
         self._color_combo.setCurrentIndex(self._color_combo.findData("Yellow"))
@@ -73,8 +75,8 @@ class NoteDialog(ItemDialog):
         self._text_edit.setFocus()
 
     def _show_color(self):
-        code = NOTE_COLORS[self._color_combo.currentData()]
-        self._text_edit.setStyleSheet(f"QPlainTextEdit {{ background-color: {code}; color: #202124; }}")
+        code = theme.note_color(self._color_combo.currentData())
+        self._text_edit.setStyleSheet(f"QPlainTextEdit {{ background-color: {code}; }}")
 
     def _fill(self, note: Note):
         self._text_edit.setPlainText(note.text)
@@ -102,8 +104,7 @@ class NotesView(ItemsView):
         bar = QHBoxLayout()
         layout.addLayout(bar)
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("Search notes...")
-        self._search_edit.setClearButtonEnabled(True)
+        style_search(self._search_edit, "Search notes")
         self._search_edit.textChanged.connect(self._show_items)
         bar.addWidget(self._search_edit, 1)
         refresh = QPushButton("Refresh")
@@ -111,6 +112,7 @@ class NotesView(ItemsView):
         bar.addWidget(refresh)
 
         self._cards = QListWidget()
+        self._cards.setFrameShape(QListWidget.Shape.NoFrame)
         self._cards.setViewMode(QListView.ViewMode.IconMode)
         self._cards.setResizeMode(QListView.ResizeMode.Adjust)
         self._cards.setMovement(QListView.Movement.Static)

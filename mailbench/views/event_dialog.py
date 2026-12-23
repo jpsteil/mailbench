@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTimeEdit, QVBoxLayout, QWidget
 )
 
+from mailbench import theme
 from mailbench.addresses import format_address, is_valid_address, parse_email_address, split_addresses
 from mailbench.calendar_data import (
     DAY, FREQUENCIES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, CalendarEvent, is_custom_rule,
@@ -158,7 +159,7 @@ class EventDialog(QDialog):
         form.addRow("Repeats:", self._row(self._repeat_combo, self._interval_label, self._interval_spin,
                                           self._interval_unit, self._until_check, self._until_date))
         self._custom_label = QLabel("This event has a custom repeat pattern. Changing it here replaces it.")
-        self._custom_label.setStyleSheet("color: #856404;")
+        theme.set_role(self._custom_label, "warning")
         self._custom_label.hide()
         form.addRow("", self._custom_label)
 
@@ -181,7 +182,7 @@ class EventDialog(QDialog):
         self._guests_label = QLabel()
         self._guests_label.setTextFormat(Qt.TextFormat.PlainText)
         self._guests_label.setWordWrap(True)
-        self._guests_label.setStyleSheet("color: gray;")
+        theme.set_role(self._guests_label, "muted")
         self._guests_label.hide()
         form.addRow("", self._guests_label)
 
@@ -221,7 +222,7 @@ class EventDialog(QDialog):
         if can_delete:
             add("Delete", lambda: self.deleteRequested.emit())
         self._status_label = QLabel()
-        self._status_label.setStyleSheet("color: gray;")
+        theme.set_role(self._status_label, "muted")
         row.addWidget(self._status_label, 1)
         close_button = QPushButton("Cancel" if self._can_edit else "Close")
         close_button.setAutoDefault(False)
@@ -349,19 +350,19 @@ class EventDialog(QDialog):
 
     def _show_room_status(self, unknown_text: str):
         self._room_label.setVisible(self._room_key is not None)
-        color = "gray"
+        role = "muted"
         if self._room_busy is None:
             text = unknown_text
         elif self._room_busy:
             text = self._describe_busy()
-            color = "#c5221f"
+            role = "danger"
         else:
             text = "Free at this time"
-            color = "#188038"
+            role = "success"
         if self._room_busy is not None and self._repeat_combo.currentData():
             text += " (other dates of the series aren't checked)"
         self._room_label.setText(text)
-        self._room_label.setStyleSheet(f"color: {color};")
+        theme.set_role(self._room_label, role)
 
     def _describe_busy(self) -> str:
         """Describe when the room is taken, like 'Busy 9:00 AM – 10:00 AM'."""

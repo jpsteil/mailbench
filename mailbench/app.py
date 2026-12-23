@@ -14,7 +14,7 @@ import threading
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeView, QListView, QTextEdit, QLabel, QLineEdit,
-    QToolBar, QStatusBar, QMenu, QMenuBar, QMessageBox, QFrame,
+    QStatusBar, QMenu, QMenuBar, QMessageBox, QFrame,
     QStyledItemDelegate, QStyle, QAbstractItemView, QSizePolicy,
     QPushButton, QDialog, QFileDialog, QGridLayout, QStackedWidget,
     QToolButton, QProgressDialog
@@ -28,7 +28,7 @@ except ImportError:
 from PySide6.QtCore import (
     Qt, QAbstractListModel, QModelIndex, QSize, Signal, Slot,
     QTimer, QThread, QObject, QSettings, QMetaObject, Q_ARG, QGenericArgument,
-    QEvent, QPoint, QMimeData
+    QEvent, QPoint, QMimeData, QRect, QRectF
 )
 from PySide6.QtGui import (
     QFont, QFontMetrics, QPainter, QColor, QPen, QBrush, QAction,
@@ -43,8 +43,10 @@ from mailbench.calendar_manager import CalendarManager
 from mailbench.contacts_manager import ContactsManager
 from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
-from mailbench.new_mail import NewMailTracker
+from mailbench import theme
 from mailbench.html_safety import block_remote_images, sanitize_html
+from mailbench.icons import get_icon, set_icon, update_icons
+from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
 from mailbench.version import __version__
 from mailbench.views.calendar_view import CalendarView
 from mailbench.views.folder_panel import MESSAGE_MIME_TYPE, FolderPanel
@@ -53,28 +55,46 @@ from mailbench.views.contacts_panel import ContactsPanel
 from mailbench.views.contact_detail import ContactDetailView
 from mailbench.views.notes_view import NotesView
 from mailbench.views.tasks_view import TasksView
+from mailbench.views.widgets import (
+    ImagesBanner, MessageHeader, create_attachment_card, icon_button, parse_kerio_date, style_search,
+    update_web_view
+)
 
 
-def get_icon(theme_names: list, standard_pixmap: QStyle.StandardPixmap = None) -> QIcon:
-    """Get icon from theme with fallback to Qt standard icon.
+def display_html(body: str, subject: str, allow_images: bool, fold: bool = True) -> tuple[str, bool]:
+    """Prepare a received HTML body for display.
 
-    Args:
-        theme_names: List of freedesktop icon theme names to try
-        standard_pixmap: Qt standard pixmap to use as fallback
-
-    Returns:
-        QIcon - either from theme or standard pixmap
+    Returns (html, whether remote images were blocked). Without fold, the
+    quoted messages and the fonts are left as they are, for QTextEdit.
     """
-    for name in theme_names:
-        icon = QIcon.fromTheme(name)
-        if not icon.isNull():
-            return icon
+    body = sanitize_html(body)
+    blocked = False
+    if not allow_images:
+        original = body
+        body = block_remote_images(body)
+        blocked = body != original
+    if fold:
+        body = with_style(fold_quotes(body, subject))
+    return body, blocked
 
-    # Fall back to Qt standard icon
-    if standard_pixmap is not None:
-        return QApplication.style().standardIcon(standard_pixmap)
 
-    return QIcon()
+def with_style(body: str) -> str:
+    """Add the default fonts and spacing to an HTML body."""
+    style = ("<style>body { font-family: sans-serif; margin: 8px 3px; } p { margin: 0.3em 0; } div { margin: 0; }"
+             f"{FOLD_STYLE}</style>")
+    if body.lower().strip().startswith(('<!doctype', '<html')):
+        # Insert style after <head> or <html> tag
+        for tag in ['<head>', '<HEAD>', '<html>', '<HTML>']:
+            if tag in body:
+                return body.replace(tag, tag + style, 1)
+        return body
+    return f"<html><head>{style}</head><body>{body}</body></html>"
+
+
+def display_text(body: str, subject: str) -> str:
+    """Convert a received plain text body to HTML for display."""
+    return with_style("<div style='white-space: pre-wrap; overflow-wrap: anywhere;'>"
+                      f"{text_to_html(body, subject)}</div>")
 
 
 def detect_homograph(domain: str) -> tuple[bool, str]:
@@ -270,14 +290,6 @@ if HAS_WEBENGINE:
             return False
 
 
-# Icons (Unicode)
-ICON_FLAG = "\u2691"  # Filled flag
-ICON_FLAG_EMPTY = "\u2690"  # Empty/hollow flag
-ICON_REPLY = "\u21b5"
-ICON_FORWARD = "\u21b7"
-ICON_ATTACH = "\U0001F4CE"
-
-
 class MessageData:
     """Container for message data."""
     def __init__(self, data: dict):
@@ -296,6 +308,8 @@ class MessageData:
         self.is_forwarded = data.get('is_forwarded', False)
         self.has_attachments = data.get('has_attachments', False)
         self._raw = data
+        received = parse_kerio_date(self.date_received)
+        self.day: Optional[date] = received.date() if received else None
 
     @property
     def sender_display(self) -> str:
@@ -326,7 +340,10 @@ class MessageData:
                 hour = dt.hour % 12 or 12
                 return f"{hour}:{dt.strftime('%M')} {dt.strftime('%p')}"
             elif msg_date == today - timedelta(days=1):
-                return "Yesterday"
+                hour = dt.hour % 12 or 12
+                return f"{hour}:{dt.strftime('%M')} {dt.strftime('%p')}"
+            elif today - timedelta(days=7) < msg_date < today:
+                return f"{dt:%a} {dt.month}/{dt.day}"
             else:
                 return f"{dt.month}/{dt.day}/{dt.year}"
         except Exception:
@@ -344,23 +361,24 @@ class MessageData:
         else:
             return f"{self.size / (1024 * 1024):.1f} MB"
 
-    @property
-    def icons(self) -> str:
-        """Get status icons string."""
-        result = ""
-        if self.is_flagged:
-            result += ICON_FLAG + " "
-        if self.is_answered:
-            result += ICON_REPLY + " "
-        elif self.is_forwarded:
-            result += ICON_FORWARD + " "
-        if self.has_attachments:
-            result += "*"
-        return result.strip()
+
+def day_heading(day: Optional[date], today: date) -> str:
+    """Get the heading a day's messages are listed under."""
+    if day is None:
+        return ""
+    if day >= today:
+        return "Today"
+    if day == today - timedelta(days=1):
+        return "Yesterday"
+    if day > today - timedelta(days=7):
+        return "Last 7 days"
+    return f"{day:%B}" if day.year == today.year else f"{day:%B %Y}"
 
 
 class MessageListModel(QAbstractListModel):
     """Model for the message list."""
+
+    HEADING_ROLE = Qt.ItemDataRole.UserRole + 1  # Text above the first message of a period
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -382,8 +400,23 @@ class MessageListModel(QAbstractListModel):
             return msg
         elif role == Qt.ItemDataRole.UserRole:
             return msg.item_id
+        elif role == Qt.ItemDataRole.AccessibleTextRole:
+            state = "" if msg.is_read else "Unread, "
+            return f"{state}{msg.sender_display}, {msg.subject}, {msg.date_display}"
+        elif role == self.HEADING_ROLE:
+            return self.heading(index.row())
 
         return None
+
+    def heading(self, row: int) -> str:
+        """Get the heading above a message, if it's the first one of its period."""
+        day = self._filtered_messages[row].day
+        previous = self._filtered_messages[row - 1].day if row else None
+        if day == previous:
+            return ""
+        today = date.today()
+        heading = day_heading(day, today)
+        return heading if heading != day_heading(previous, today) else ""
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         """Return item flags - enable dragging."""
@@ -618,59 +651,51 @@ class MessageListModel(QAbstractListModel):
 
 
 class MessageDelegate(QStyledItemDelegate):
-    """Custom delegate for Kerio-style message rows."""
+    """Paints the messages, with a heading above the first one of a period."""
 
-    FLAG_WIDTH = 24  # Left column for clickable flag
-    DATE_WIDTH = 90
-    PADDING = 8
-    RIGHT_PADDING = 28
+    AVATAR = 34
+    SIDE = 6  # Space beside the rounded background
+    PADDING = 10  # Inside of it
+    ICON = 16
 
     # Signal emitted when flag icon is clicked (item_id, new_flagged_state)
     flagClicked = Signal(str, bool)
 
-    def __init__(self, parent=None, dark_mode=False, font_size=12):
+    def __init__(self, parent=None, font_size=12):
         super().__init__(parent)
-        self.dark_mode = dark_mode
-        self.font_size = font_size
-        self._row_height = max(48, int(font_size * 4))  # Scale row height with font
         self._show_recipients = False  # True for Sent/Drafts folders
-        self._setup_colors()
+        self.set_font_size(font_size)
 
     def set_show_recipients(self, show: bool):
         """Set whether to show recipients instead of sender (for Sent/Drafts)."""
         self._show_recipients = show
 
-    def _setup_colors(self):
-        """Setup colors based on theme."""
-        if self.dark_mode:
-            self.bg_color = QColor("#2b2b2b")
-            self.bg_unread = QColor("#353535")
-            self.fg_color = QColor("#a9b7c6")
-            self.fg_bold = QColor("#ffffff")
-            self.secondary = QColor("#888888")
-            self.select_bg = QColor("#214283")
-            self.border_color = QColor("#404040")
-        else:
-            self.bg_color = QColor("#ffffff")
-            self.bg_unread = QColor("#f0f4f8")
-            self.fg_color = QColor("#000000")
-            self.fg_bold = QColor("#000000")
-            self.secondary = QColor("#000000")  # Black text
-            self.select_bg = QColor("#0078d4")
-            self.border_color = QColor("#e0e0e0")
-
-    def set_dark_mode(self, dark: bool):
-        """Update dark mode setting."""
-        self.dark_mode = dark
-        self._setup_colors()
-
     def set_font_size(self, size: int):
         """Update font size."""
-        self.font_size = size
-        self._row_height = max(48, int(size * 4))
+        font = QApplication.font()
+        font.setPointSize(size)
+        self._font = font
+        self._bold_font = theme.scaled_font(font, bold=True)
+        self._small_font = theme.scaled_font(font, -1)
+        self._heading_font = theme.scaled_font(font, -1, bold=True)
+        self._line = QFontMetrics(self._bold_font).height()
+        self._small_line = QFontMetrics(self._small_font).height()
+        self._row_height = max(self.AVATAR, self._line + self._small_line + 3) + 18
+        self._heading_height = QFontMetrics(self._heading_font).height() + 16
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(option.rect.width(), self._row_height)
+        heading = index.data(MessageListModel.HEADING_ROLE)
+        return QSize(100, self._row_height + (self._heading_height if heading else 0))
+
+    def message_rect(self, rect: QRect, index: QModelIndex) -> QRect:
+        """Get the part of a row below the heading."""
+        heading = index.data(MessageListModel.HEADING_ROLE)
+        return rect.adjusted(0, self._heading_height, 0, 0) if heading else rect
+
+    def _flag_rect(self, rect: QRect) -> QRect:
+        """Get the area of the flag in a message's part of the row."""
+        top = rect.top() + 9 + self._line + 3 + (self._small_line - self.ICON) // 2
+        return QRect(rect.right() - self.SIDE - self.PADDING - self.ICON, top, self.ICON, self.ICON)
 
     def paint(self, painter: QPainter, option, index: QModelIndex):
         msg: MessageData = index.data(Qt.ItemDataRole.DisplayRole)
@@ -679,140 +704,82 @@ class MessageDelegate(QStyledItemDelegate):
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        align = Qt.AlignmentFlag
 
-        rect = option.rect
-        is_selected = option.state & QStyle.StateFlag.State_Selected
+        rect = self.message_rect(option.rect, index)
+        left = rect.left() + self.SIDE + self.PADDING
+        right = rect.right() - self.SIDE - self.PADDING
+        if rect.top() != option.rect.top():
+            painter.setFont(self._heading_font)
+            painter.setPen(QColor(theme.MUTED))
+            painter.drawText(QRect(left, option.rect.top(), right - left, self._heading_height - 4),
+                             align.AlignLeft | align.AlignBottom, index.data(MessageListModel.HEADING_ROLE))
 
-        # Background
-        if is_selected:
-            painter.fillRect(rect, self.select_bg)
-        elif not msg.is_read:
-            painter.fillRect(rect, self.bg_unread)
-        else:
-            painter.fillRect(rect, self.bg_color)
-
-        # Text colors
-        if is_selected:
-            sender_color = Qt.GlobalColor.white
-            subject_color = Qt.GlobalColor.white
-            meta_color = QColor("#cccccc")
-        else:
-            sender_color = self.fg_bold if not msg.is_read else self.fg_color
-            subject_color = self.secondary
-            meta_color = self.secondary
-
-        # Fonts - scale based on font_size setting
-        sender_font = painter.font()
-        if not msg.is_read:
-            sender_font.setBold(True)
-        sender_font.setPointSize(self.font_size)
-
-        subject_font = painter.font()
-        subject_font.setPointSize(max(8, self.font_size - 1))
-
-        meta_font = painter.font()
-        meta_font.setPointSize(max(8, self.font_size - 1))
-
-        small_font = painter.font()
-        small_font.setPointSize(max(7, self.font_size - 2))
-
-        # Calculate positions
-        x = rect.x() + self.PADDING
-        y = rect.y()
-        h = rect.height()
-
-        # Left column - clickable flag (always visible)
-        flag_x = x
-        flag_icon = ICON_FLAG if msg.is_flagged else ICON_FLAG_EMPTY
-        flag_color = QColor("#e6a100") if msg.is_flagged else meta_color
-        painter.setFont(meta_font)
-        painter.setPen(QPen(flag_color))
-        painter.drawText(flag_x, y, self.FLAG_WIDTH, h,
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter, flag_icon)
-
-        # Right column - date on top, indicators below (fixed width)
-        right_col_width = self.DATE_WIDTH + 30
-        date_x = rect.x() + rect.width() - self.RIGHT_PADDING - right_col_width
-
-        # Date (top right)
-        painter.setFont(meta_font)
-        painter.setPen(QPen(meta_color))
-        painter.drawText(date_x, y + 6, right_col_width, 20,
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, msg.date_display)
-
-        # Indicators (bottom right) - attachment, reply/forward (not flag, it's on left)
-        painter.setFont(small_font)
-        indicators = ""
-        if msg.is_answered:
-            indicators += ICON_REPLY + " "
-        elif msg.is_forwarded:
-            indicators += ICON_FORWARD + " "
-        if msg.has_attachments:
-            indicators += ICON_ATTACH
-        if indicators:
-            painter.drawText(date_x, y + 26, right_col_width, 20,
-                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, indicators.strip())
-
-        # Sender and subject (middle)
-        left_x = x + self.FLAG_WIDTH + 4
-        available_w = date_x - left_x - 8
-        left_w = max(20, available_w)  # Minimum width to prevent negative
-
-        # Clip to prevent overflow on Windows - never extend past date column
-        clip_w = min(left_w, available_w) if available_w > 0 else 0
-        if clip_w > 0:
-            painter.setClipRect(left_x, y, clip_w, h)
-        else:
-            # Panel too narrow - skip drawing sender/subject
-            painter.setClipping(False)
-            painter.setPen(QPen(self.border_color))
-            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
-            painter.restore()
-            return
+        theme.draw_row(painter, QRectF(rect).adjusted(self.SIDE, 1, -self.SIDE, -1), is_selected, is_hovered)
 
         # Sender (or Recipient for Sent/Drafts folders)
-        painter.setFont(sender_font)
-        painter.setPen(QPen(sender_color))
-        sender_text = msg.recipient_display if self._show_recipients else msg.sender_display
-        fm = QFontMetrics(sender_font)
-        sender_text = fm.elidedText(sender_text, Qt.TextElideMode.ElideRight, clip_w)
-        painter.drawText(left_x, y + 6, clip_w, 20,
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, sender_text)
+        if self._show_recipients:
+            name, key = msg.recipient_display, msg.to_email
+            initials_of = msg.to_name or msg.to_email
+        else:
+            name, key = msg.sender_display, msg.sender_email
+            initials_of = name
+        avatar_top = rect.top() + (rect.height() - self.AVATAR) / 2
+        theme.draw_avatar(painter, QRectF(left, avatar_top, self.AVATAR, self.AVATAR), initials_of, key)
 
-        # Subject
-        painter.setFont(subject_font)
-        painter.setPen(QPen(subject_color))
-        subject_text = msg.subject
-        fm = QFontMetrics(subject_font)
-        subject_text = fm.elidedText(subject_text, Qt.TextElideMode.ElideRight, clip_w)
-        painter.drawText(left_x, y + 26, clip_w, 20,
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, subject_text)
+        text_left = left + self.AVATAR + 10
+        top = rect.top() + 9
+        if not is_selected and not is_hovered:
+            painter.setPen(QColor(theme.HOVER))
+            painter.drawLine(text_left, rect.bottom(), right, rect.bottom())
 
-        # Reset clip for border drawing
-        painter.setClipping(False)
+        # Date
+        painter.setFont(self._small_font)
+        painter.setPen(QColor(theme.MUTED if msg.is_read else theme.ACCENT_TEXT))
+        date_width = painter.fontMetrics().horizontalAdvance(msg.date_display)
+        painter.drawText(QRect(right - date_width, top, date_width, self._line),
+                         align.AlignRight | align.AlignVCenter, msg.date_display)
 
-        # Bottom border
-        painter.setPen(QPen(self.border_color))
-        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        self._draw_line(painter, QRect(text_left, top, right - date_width - 8 - text_left, self._line),
+                        name, self._font if msg.is_read else self._bold_font, theme.TEXT)
 
+        # Icons below the date. The flag can be clicked while the mouse is over the row.
+        icon_area = self._flag_rect(rect)
+        icons_left = right
+        if msg.is_flagged or is_hovered:
+            get_icon("flag", theme.FLAG if msg.is_flagged else theme.MUTED).paint(painter, icon_area)
+            icons_left = icon_area.left() - 4
+        for shown, icon in ((msg.has_attachments, "attachment"), (msg.is_answered, "reply"),
+                            (msg.is_forwarded and not msg.is_answered, "forward")):
+            if shown:
+                icon_area.moveRight(icons_left)
+                get_icon(icon).paint(painter, icon_area)
+                icons_left = icon_area.left() - 4
+
+        self._draw_line(painter, QRect(text_left, top + self._line + 3, icons_left - 4 - text_left, self._small_line),
+                        msg.subject, self._small_font, theme.MUTED if msg.is_read else theme.TEXT)
         painter.restore()
+
+    @staticmethod
+    def _draw_line(painter: QPainter, area: QRect, text: str, font: QFont, color: str):
+        """Paint a line of text, shortened to fit."""
+        if area.width() < 10:
+            return
+        painter.setFont(font)
+        painter.setPen(QColor(color))
+        text = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, area.width())
+        painter.drawText(area, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
     def editorEvent(self, event, model, option, index) -> bool:
         """Handle mouse events - detect clicks on flag area."""
-        if event.type() == QEvent.Type.MouseButtonRelease:
-            # Check if click was in flag area
-            rect = option.rect
-            flag_x = rect.x() + self.PADDING
-            flag_end = flag_x + self.FLAG_WIDTH
-
-            click_x = event.position().x()
-            if flag_x <= click_x <= flag_end:
-                msg: MessageData = index.data(Qt.ItemDataRole.DisplayRole)
-                if msg:
-                    # Toggle flag state
-                    new_flagged = not msg.is_flagged
-                    self.flagClicked.emit(msg.item_id, new_flagged)
-                    return True
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            area = self._flag_rect(self.message_rect(option.rect, index)).adjusted(-4, -4, 6, 6)
+            msg: MessageData = index.data(Qt.ItemDataRole.DisplayRole)
+            if msg and area.contains(event.position().toPoint()):
+                self.flagClicked.emit(msg.item_id, not msg.is_flagged)
+                return True
 
         return super().editorEvent(event, model, option, index)
 
@@ -836,6 +803,13 @@ class DraggableListView(QListView):
 
     dragStarted = Signal()
     dragEnded = Signal()
+
+    def indexAt(self, position: QPoint) -> QModelIndex:
+        """Get the message at a position. The headings don't belong to one."""
+        index = super().indexAt(position)
+        if index.isValid() and position.y() < self.itemDelegate().message_rect(self.visualRect(index), index).top():
+            return QModelIndex()
+        return index
 
     def startDrag(self, supportedActions):
         """Override to create drag with offset hotspot so cursor stays visible."""
@@ -862,13 +836,17 @@ class DraggableListView(QListView):
         # Create pixmap with label
         font = self.font()
         fm = QFontMetrics(font)
-        text_width = fm.horizontalAdvance(label) + 16
-        text_height = fm.height() + 8
+        text_width = fm.horizontalAdvance(label) + 24
+        text_height = fm.height() + 10
 
         pixmap = QPixmap(text_width, text_height)
-        pixmap.fill(QColor(70, 130, 180, 200))  # Steel blue, semi-transparent
+        pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.ACCENT))
+        painter.drawRoundedRect(pixmap.rect(), 7, 7)
         painter.setPen(QColor(255, 255, 255))
         painter.setFont(font)
         painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, label)
@@ -899,25 +877,7 @@ class BlockDropZone(QLabel):
 
     def _update_style(self, highlight: bool):
         """Update visual style based on drag state."""
-        if highlight:
-            self.setStyleSheet("""
-                QLabel {
-                    background-color: #ffcccc;
-                    border: 2px dashed #cc0000;
-                    border-radius: 4px;
-                    padding: 4px;
-                    font-weight: bold;
-                }
-            """)
-        else:
-            self.setStyleSheet("""
-                QLabel {
-                    background-color: #f0f0f0;
-                    border: 1px solid #ccc;
-                    border-radius: 4px;
-                    padding: 4px;
-                }
-            """)
+        theme.set_property(self, "highlight", highlight)
 
     def dragEnterEvent(self, event):
         """Handle drag enter - accept if it's a message."""
@@ -954,9 +914,11 @@ class BlockDropZone(QLabel):
 class MessageWindow(QMainWindow):
     """Separate window for viewing a message."""
 
-    def __init__(self, parent, msg_data: dict, full_data: dict = None, dark_mode: bool = False, account_id: int = None):
+    def __init__(self, parent, msg_data: dict, full_data: dict = None, dark_mode: bool = False, account_id: int = None,
+                 allow_images: bool = False):
         super().__init__(parent)
         self.msg_data = msg_data
+        self._allow_images = allow_images  # Remote ones, which include those in signatures
         self.full_data = full_data or {}
         self.account_id = account_id
         self._dark_mode = dark_mode
@@ -992,113 +954,37 @@ class MessageWindow(QMainWindow):
         return not self._compose_widget or self._compose_widget.confirm_discard()
 
     def _create_ui(self):
-        # Toolbar matching main window style
-        toolbar = QToolBar("Message Toolbar")
-        toolbar.setMovable(False)
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        toolbar.setIconSize(QSize(20, 20))
-        self.addToolBar(toolbar)
-
-        reply_icon = get_icon(
-            ["mail-reply-sender", "go-previous"],
-            QStyle.StandardPixmap.SP_ArrowBack
-        )
-        reply_action = QAction(reply_icon, "Reply", self)
-        reply_action.triggered.connect(self._reply)
-        toolbar.addAction(reply_action)
-
-        reply_all_icon = get_icon(
-            ["mail-reply-all", "mail-reply-sender"],
-            QStyle.StandardPixmap.SP_ArrowBack
-        )
-        reply_all_action = QAction(reply_all_icon, "Reply All", self)
-        reply_all_action.triggered.connect(self._reply_all)
-        toolbar.addAction(reply_all_action)
-
-        forward_icon = get_icon(
-            ["mail-forward", "go-next"],
-            QStyle.StandardPixmap.SP_ArrowForward
-        )
-        forward_action = QAction(forward_icon, "Forward", self)
-        forward_action.triggered.connect(self._forward)
-        toolbar.addAction(forward_action)
-
-        toolbar.addSeparator()
-
-        delete_icon = get_icon(
-            ["edit-delete", "user-trash"],
-            QStyle.StandardPixmap.SP_TrashIcon
-        )
-        delete_action = QAction(delete_icon, "Delete", self)
-        delete_action.triggered.connect(self._delete)
-        toolbar.addAction(delete_action)
+        actions = []
+        for icon, text, handler in (("reply", "Reply", self._reply), ("reply_all", "Reply All", self._reply_all),
+                                    ("forward", "Forward", self._forward), ("delete", "Delete", self._delete)):
+            action = QAction(text, self)
+            set_icon(action, icon)
+            action.triggered.connect(handler)
+            actions.append(action)
 
         # Use stacked widget to switch between message view and compose
         self._stack = QStackedWidget()
         self.setCentralWidget(self._stack)
 
         # Message view widget (index 0)
-        self._message_widget = QWidget()
+        self._message_widget = theme.make_panel(QWidget(), "contentPanel")
         layout = QVBoxLayout(self._message_widget)
-        layout.setContentsMargins(10, 10, 10, 10)
-
-        # Header - fixed size, doesn't stretch
-        sender_name = self.msg_data.get('sender_name', '')
-        sender_email = self.msg_data.get('sender_email', '')
-        if sender_name and sender_email:
-            sender = f"{sender_name} <{sender_email}>"
-        else:
-            sender = sender_name or sender_email or 'Unknown'
-
-        from_label = QLabel(f"From: {sender}")
-        from_label.setFont(QFont("", 10, QFont.Weight.Bold))
-        from_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        layout.addWidget(from_label)
-
-        to_str = self.full_data.get('to', '')
-        to_label = QLabel(f"To: {to_str}")
-        to_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        to_label.setWordWrap(True)
-        layout.addWidget(to_label)
-
-        cc_str = self.full_data.get('cc', '')
-        if cc_str:
-            cc_label = QLabel(f"CC: {cc_str}")
-            cc_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            cc_label.setWordWrap(True)
-            layout.addWidget(cc_label)
+        layout.setContentsMargins(18, 14, 14, 6)
 
         subject = self.msg_data.get('subject', '(No Subject)')
-        subject_label = QLabel(f"Subject: {subject}")
-        subject_label.setFont(QFont("", 10, QFont.Weight.Bold))
-        subject_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        layout.addWidget(subject_label)
+        self._header = MessageHeader(actions)
+        self._header.set_message(self.msg_data.get('sender_name', ''), self.msg_data.get('sender_email', ''),
+                                 subject, self.msg_data.get('date_received', ''))
+        self._header.recipients.set_recipients(self.full_data.get('to', ''), self.full_data.get('cc', ''))
+        self._header.attachments.set_cards(
+            [self.parent().create_received_attachment_card(att, self.account_id, self)
+             for att in self.full_data.get('attachments', [])])
+        layout.addWidget(self._header)
 
-        # Date
-        date = self.msg_data.get('date_received', '')
-        if date and len(date) >= 15:
-            try:
-                date_part = date[:8]
-                time_part = date[9:15]
-                dt = datetime.strptime(f"{date_part}{time_part}", "%Y%m%d%H%M%S")
-                date = dt.strftime("%A, %B %d, %Y at %I:%M %p")
-            except Exception:
-                pass
-        date_label = QLabel(date)
-        date_label.setStyleSheet("color: gray;")
-        date_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        layout.addWidget(date_label)
-
-        # Separator
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout.addWidget(line)
+        self._images_banner = ImagesBanner(self._load_images, self._trust_sender)
+        layout.addWidget(self._images_banner)
 
         # Body - use WebEngine if available, stretches to fill space
-        body = self.full_data.get('body', '')
-        body_type = self.full_data.get('body_type', 'text')
-
         if HAS_WEBENGINE:
             self.body_text = QWebEngineView()
             # Use custom page for link safety
@@ -1106,41 +992,45 @@ class MessageWindow(QMainWindow):
             self.body_text.setPage(self._body_page)
             # Disable JavaScript for security
             self.body_text.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, False)
-            if body_type == 'html':
-                # Sanitize HTML to prevent XSS attacks
-                body = sanitize_html(body)
-                # Block remote images to prevent tracking
-                body = block_remote_images(body)
-                # Inject sans-serif font style
-                font_style = "<style>body { font-family: sans-serif; } p { margin: 0.3em 0; } div { margin: 0; }</style>"
-                if body.lower().strip().startswith('<!doctype') or body.lower().strip().startswith('<html'):
-                    for tag in ['<head>', '<HEAD>', '<html>', '<HTML>']:
-                        if tag in body:
-                            body = body.replace(tag, tag + font_style, 1)
-                            break
-                else:
-                    body = f"<html><head>{font_style}</head><body>{body}</body></html>"
-                self.body_text.setHtml(body)
-            else:
-                escaped_body = body.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
-                self.body_text.setHtml(f"<html><body><pre style='white-space: pre-wrap; font-family: sans-serif;'>{escaped_body}</pre></body></html>")
         else:
             self.body_text = QTextEdit()
             self.body_text.setReadOnly(True)
             self.body_text.setOpenExternalLinks(True)
             self.body_text.setFont(QFont("Sans Serif", 12))
-            if body_type == 'html':
-                # Sanitize HTML to prevent XSS attacks
-                body = sanitize_html(body)
-                # Block remote images to prevent tracking
-                body = block_remote_images(body)
-                self.body_text.setHtml(body)
-            else:
-                self.body_text.setPlainText(body)
+        self._show_body()
         layout.addWidget(self.body_text, 1)  # stretch factor = 1
+        self.body_text.setFocus()  # For scrolling with the keyboard
 
         # Add message widget to stack
         self._stack.addWidget(self._message_widget)
+
+    def _show_body(self):
+        """Show the body, with a bar above it if images were blocked."""
+        body = self.full_data.get('body', '')
+        subject = self.msg_data.get('subject', '(No Subject)')
+        blocked = False
+        if self.full_data.get('body_type', 'text') == 'html':
+            body, blocked = display_html(body, subject, self._allow_images, fold=HAS_WEBENGINE)
+            self.body_text.setHtml(body)
+        elif HAS_WEBENGINE:
+            self.body_text.setHtml(display_text(body, subject))
+        else:
+            self.body_text.setPlainText(body)
+
+        if blocked:
+            self._images_banner.show_for(self.msg_data.get('sender_email', ''))
+        else:
+            self._images_banner.hide()
+
+    def _load_images(self):
+        """Load remote images for this message only."""
+        self._allow_images = True
+        self._show_body()
+
+    def _trust_sender(self):
+        """Always load images from this sender, starting with this message."""
+        self.parent().trust_sender(self.msg_data.get('sender_email', ''))
+        self._load_images()
 
     def _show_compose(self, reply_to=None, forward=None):
         """Show compose widget in this window."""
@@ -1204,7 +1094,8 @@ class MessageWindow(QMainWindow):
             'to': self.full_data.get('to', ''),
             'body': self.full_data.get('body', ''),
             'body_type': self.full_data.get('body_type', 'text'),
-            'reply_all': False
+            'reply_all': False,
+            'allow_remote_images': self._allow_images
         }
         self._show_compose(reply_to=reply_data)
 
@@ -1219,7 +1110,8 @@ class MessageWindow(QMainWindow):
             'cc': self.full_data.get('cc', ''),
             'body': self.full_data.get('body', ''),
             'body_type': self.full_data.get('body_type', 'text'),
-            'reply_all': True
+            'reply_all': True,
+            'allow_remote_images': self._allow_images
         }
         self._show_compose(reply_to=reply_data)
 
@@ -1232,7 +1124,9 @@ class MessageWindow(QMainWindow):
             'date': self.msg_data.get('date_received', ''),
             'to': self.full_data.get('to', ''),
             'body': self.full_data.get('body', ''),
-            'body_type': self.full_data.get('body_type', 'text')
+            'body_type': self.full_data.get('body_type', 'text'),
+            'allow_remote_images': self._allow_images,
+            'attachments': self.full_data.get('attachments', [])
         }
         self._show_compose(forward=forward_data)
 
@@ -1251,8 +1145,9 @@ class MessageWindow(QMainWindow):
         self.close()
 
     def _apply_theme(self):
-        """Use system defaults."""
-        self.setStyleSheet("")
+        """Color the message. The rest follows the main window's style sheet."""
+        if HAS_WEBENGINE:
+            update_web_view(self.body_text)
 
 
 class MailbenchWindow(QMainWindow):
@@ -1300,9 +1195,8 @@ class MailbenchWindow(QMainWindow):
         self._current_message_full_data: Optional[dict] = None
         self._message_windows: list[MessageWindow] = []
 
-        # Theme setting - always light mode for now
-        self._theme_setting = "Light"
-        self._dark_mode = False
+        self._theme_setting = self.db.get_setting("theme", "System")
+        self._dark_mode = self._detect_dark_mode()
 
         # Font size from settings
         self.font_size = int(self.db.get_setting("font_size", "12"))
@@ -1312,7 +1206,7 @@ class MailbenchWindow(QMainWindow):
 
         # Build UI
         self._create_menu()
-        self._create_toolbar()
+        self._create_actions()
         self._create_main_layout()
         self._create_statusbar()
 
@@ -1321,6 +1215,7 @@ class MailbenchWindow(QMainWindow):
 
         # Apply theme, font, and zoom
         self._apply_theme()
+        QApplication.styleHints().colorSchemeChanged.connect(self._on_system_theme_changed)
         self._apply_font_size()
         self._apply_preview_zoom()
 
@@ -1469,79 +1364,26 @@ class MailbenchWindow(QMainWindow):
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
 
-    def _create_toolbar(self):
-        """Create the toolbar."""
-        toolbar = QToolBar("Main Toolbar")
-        toolbar.setMovable(False)
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        toolbar.setIconSize(QSize(20, 20))
-        self._toolbar = toolbar
-        self.addToolBar(toolbar)
+    def _create_actions(self):
+        """Create the actions of the icon buttons."""
+        def create(icon, text, tooltip, handler):
+            action = QAction(text, self)
+            set_icon(action, icon)
+            action.setToolTip(tooltip)
+            action.triggered.connect(handler)
+            return action
 
-        # Create actions with icons (theme icons with Qt standard fallbacks)
-        new_icon = get_icon(
-            ["mail-message-new", "document-new"],
-            QStyle.StandardPixmap.SP_FileDialogNewFolder
-        )
-        new_action = QAction(new_icon, "New", self)
-        new_action.triggered.connect(self._new_message)
-        new_action.setToolTip("Compose new message (Ctrl+N)")
-        toolbar.addAction(new_action)
-
-        toolbar.addSeparator()
-
-        reply_icon = get_icon(
-            ["mail-reply-sender", "go-previous"],
-            QStyle.StandardPixmap.SP_ArrowBack
-        )
-        self._reply_action = QAction(reply_icon, "Reply", self)
-        self._reply_action.triggered.connect(self._reply)
-        self._reply_action.setToolTip("Reply to sender (Ctrl+R)")
-        toolbar.addAction(self._reply_action)
-
-        reply_all_icon = get_icon(
-            ["mail-reply-all", "mail-reply-sender"],
-            QStyle.StandardPixmap.SP_ArrowBack
-        )
-        self._reply_all_action = QAction(reply_all_icon, "Reply All", self)
-        self._reply_all_action.triggered.connect(self._reply_all)
-        self._reply_all_action.setToolTip("Reply to all (Ctrl+Shift+R)")
-        toolbar.addAction(self._reply_all_action)
-
-        forward_icon = get_icon(
-            ["mail-forward", "go-next"],
-            QStyle.StandardPixmap.SP_ArrowForward
-        )
-        self._forward_action = QAction(forward_icon, "Forward", self)
-        self._forward_action.triggered.connect(self._forward)
-        self._forward_action.setToolTip("Forward message (Ctrl+Shift+F)")
-        toolbar.addAction(self._forward_action)
-
-        toolbar.addSeparator()
-
-        delete_icon = get_icon(
-            ["edit-delete", "user-trash"],
-            QStyle.StandardPixmap.SP_TrashIcon
-        )
-        self._delete_action = QAction(delete_icon, "Delete", self)
-        self._delete_action.triggered.connect(self._delete_messages)
-        self._delete_action.setToolTip("Delete selected messages (Delete)")
-        toolbar.addAction(self._delete_action)
-
-        refresh_icon = get_icon(
-            ["view-refresh", "sync"],
-            QStyle.StandardPixmap.SP_BrowserReload
-        )
-        refresh_action = QAction(refresh_icon, "Refresh", self)
-        refresh_action.triggered.connect(self._check_mail)
-        refresh_action.setToolTip("Check for new mail (F5)")
-        toolbar.addAction(refresh_action)
+        self._refresh_action = create("refresh", "Refresh", "Check for new mail (F5)", self._check_mail)
+        self._reply_action = create("reply", "Reply", "Reply to sender (Ctrl+R)", self._reply)
+        self._reply_all_action = create("reply_all", "Reply All", "Reply to all (Ctrl+Shift+R)", self._reply_all)
+        self._forward_action = create("forward", "Forward", "Forward message (Ctrl+Shift+F)", self._forward)
+        self._delete_action = create("delete", "Delete", "Delete selected messages (Delete)", self._delete_messages)
 
         # Initially disable message actions (no message selected)
         self._update_message_actions(False)
 
     def _update_message_actions(self, enabled: bool):
-        """Enable or disable message-related toolbar actions."""
+        """Enable or disable the actions for the open message."""
         self._reply_action.setEnabled(enabled)
         self._reply_all_action.setEnabled(enabled)
         self._forward_action.setEnabled(enabled)
@@ -1586,17 +1428,15 @@ class MailbenchWindow(QMainWindow):
 
         layout.addWidget(self._content_stack, 1)
 
-        # Number of new messages on the mail icon
-        self._new_mail = NewMailTracker()
-        self._new_mail_account_id: Optional[int] = None
+        # Number of unread messages on the mail icon
+        self._unread_check = 0  # Number of the latest check, whose result counts
         self._inbox_ids: dict[int, str] = {}  # account_id -> folder_id
-        self._content_stack.currentChanged.connect(self._on_inbox_visibility_changed)
 
     def _create_mail_view(self) -> QWidget:
         """Create the mail view with folder panel, message list, and preview."""
         mail_widget = QWidget()
         mail_layout = QHBoxLayout(mail_widget)
-        mail_layout.setContentsMargins(5, 5, 5, 5)
+        mail_layout.setContentsMargins(0, 0, 0, 0)
         mail_layout.setSpacing(0)
 
         # Main splitter
@@ -1604,38 +1444,46 @@ class MailbenchWindow(QMainWindow):
         mail_layout.addWidget(self._splitter)
 
         # Left pane - Folder panel
-        folder_widget = QWidget()
+        folder_widget = theme.make_panel(QWidget(), "sidePanel")
         folder_layout = QVBoxLayout(folder_widget)
-        folder_layout.setContentsMargins(0, 0, 0, 0)
-        folder_layout.setSpacing(0)
+        folder_layout.setContentsMargins(6, 10, 0, 6)
+        folder_layout.setSpacing(8)
+
+        new_row = QHBoxLayout()
+        new_row.setContentsMargins(4, 0, 6, 0)
+        self._new_message_btn = theme.make_primary(QPushButton("+ New Message"))
+        self._new_message_btn.setToolTip("Compose new message (Ctrl+N)")
+        self._new_message_btn.clicked.connect(self._new_message)
+        new_row.addWidget(self._new_message_btn, 1)
+        new_row.addWidget(icon_button(self._refresh_action))
+        folder_layout.addLayout(new_row)
 
         self._folder_panel = FolderPanel()
         self._folder_panel.folderSelected.connect(self._on_folder_selected)
         self._folder_panel.messagesDropped.connect(self._on_messages_dropped)
         self._folder_panel.contextMenuRequested.connect(self._on_folder_context_menu)
-        folder_layout.addWidget(self._folder_panel)
+        folder_layout.addWidget(self._folder_panel, 1)
 
         # Block drop zones at bottom of folder panel (hidden until drag starts)
         self._block_frame = QFrame()
-        self._block_frame.setFrameStyle(QFrame.Shape.StyledPanel)
+        self._block_frame.setFrameShape(QFrame.Shape.NoFrame)
         block_layout = QVBoxLayout(self._block_frame)
         block_layout.setContentsMargins(4, 4, 4, 4)
         block_layout.setSpacing(4)
 
         # Block Domain drop zone
-        self._block_domain_zone = BlockDropZone("🚫 Block Domain", is_domain=True)
+        self._block_domain_zone = BlockDropZone("Block Domain", is_domain=True)
         self._block_domain_zone.itemDropped.connect(self._on_block_drop)
         block_layout.addWidget(self._block_domain_zone)
 
         # Block Email drop zone
-        self._block_email_zone = BlockDropZone("🚫 Block Email", is_domain=False)
+        self._block_email_zone = BlockDropZone("Block Email", is_domain=False)
         self._block_email_zone.itemDropped.connect(self._on_block_drop)
         block_layout.addWidget(self._block_email_zone)
 
         self._block_frame.hide()  # Hidden by default, shown during drag
         folder_layout.addWidget(self._block_frame)
 
-        folder_widget.setMinimumWidth(100)
         self._splitter.addWidget(folder_widget)
 
         # Right splitter (message list | preview)
@@ -1643,31 +1491,34 @@ class MailbenchWindow(QMainWindow):
         self._splitter.addWidget(self._right_splitter)
 
         # Middle pane - Message list
-        message_widget = QWidget()
+        message_widget = theme.make_panel(QWidget(), "contentPanel")
         message_layout = QVBoxLayout(message_widget)
-        message_layout.setContentsMargins(0, 0, 0, 0)
+        message_layout.setContentsMargins(0, 10, 0, 0)
 
         # Filter box
         filter_layout = QHBoxLayout()
-        filter_layout.setContentsMargins(8, 4, 4, 4)
-        filter_layout.addWidget(QLabel("Filter:"))
+        filter_layout.setContentsMargins(6, 0, 10, 0)
         self._filter_entry = FilterLineEdit()
         self._filter_entry.textChanged.connect(self._filter_messages)
-        self._filter_entry.setPlaceholderText("Type to filter...")
+        style_search(self._filter_entry, "Filter messages")
         self._filter_entry.downArrowPressed.connect(self._jump_to_message_list)
         filter_layout.addWidget(self._filter_entry)
         message_layout.addLayout(filter_layout)
 
         # Message list
         self._message_model = MessageListModel()
-        self._message_delegate = MessageDelegate(dark_mode=False, font_size=self.font_size)
+        self._headings_day = date.today()
+        self._message_delegate = MessageDelegate(font_size=self.font_size)
         self._message_delegate.flagClicked.connect(self._on_flag_clicked)
 
         self._message_list = DraggableListView()
         self._message_list.setModel(self._message_model)
         self._message_list.setItemDelegate(self._message_delegate)
         self._message_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._message_list.setUniformItemSizes(True)
+        self._message_list.setFrameShape(QFrame.Shape.NoFrame)
+        self._message_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._message_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._message_list.setMouseTracking(True)  # To repaint the row under the mouse
         self._message_list.setSpacing(0)
         self._message_list.clicked.connect(self._on_message_clicked)
         self._message_list.doubleClicked.connect(self._on_message_double_clicked)
@@ -1690,107 +1541,17 @@ class MailbenchWindow(QMainWindow):
         self._preview_stack = QStackedWidget()
 
         # Index 0: Preview widget
-        self._preview_widget = QWidget()
+        self._preview_widget = theme.make_panel(QWidget(), "contentPanel")
         preview_layout = QVBoxLayout(self._preview_widget)
-        preview_layout.setContentsMargins(5, 5, 5, 5)
-        preview_layout.setSpacing(2)
+        preview_layout.setContentsMargins(14, 12, 10, 4)
+        preview_layout.setSpacing(6)
 
-        # Preview header (fixed size area)
-        header_widget = QWidget()
-        header_layout = QVBoxLayout(header_widget)
-        header_layout.setContentsMargins(0, 0, 0, 5)
-        header_layout.setSpacing(2)
-
-        # From line with inline verification indicator
-        from_layout = QHBoxLayout()
-        from_layout.setContentsMargins(0, 0, 0, 0)
-        from_layout.setSpacing(6)
-
-        self._preview_from = QLabel("From:")
-        self._preview_from.setStyleSheet("font-weight: bold; color: #000000;")
-        from_layout.addWidget(self._preview_from)
-
-        # Sender verification indicator (inline, hidden by default)
-        self._sender_verification = QLabel("")
-        self._sender_verification.setMinimumWidth(24)
-        self._sender_verification.hide()
-        from_layout.addWidget(self._sender_verification)
-
-        from_layout.addStretch()
-        header_layout.addLayout(from_layout)
-
-        self._preview_to = QLabel("To:")
-        self._preview_to.setStyleSheet("color: #000000;")
-        header_layout.addWidget(self._preview_to)
-
-        self._preview_cc = QLabel("")
-        self._preview_cc.setStyleSheet("color: #000000;")
-        self._preview_cc.hide()  # Hidden when no CC
-        header_layout.addWidget(self._preview_cc)
-
-        self._preview_subject = QLabel("")
-        self._preview_subject.setStyleSheet("font-weight: bold; font-size: 12pt; color: #000000;")
-        self._preview_subject.setWordWrap(True)
-        header_layout.addWidget(self._preview_subject)
-
-        self._preview_date = QLabel("")
-        self._preview_date.setStyleSheet("color: gray;")
-        header_layout.addWidget(self._preview_date)
-
-        # Attachments row
-        self._attachments_layout = QHBoxLayout()
-        header_layout.addLayout(self._attachments_layout)
-
-        header_widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        preview_layout.addWidget(header_widget)
-
-        # Separator
-        self._preview_separator = QFrame()
-        self._preview_separator.setFrameShape(QFrame.Shape.HLine)
-        self._preview_separator.setFixedHeight(2)
-        self._preview_separator.setObjectName("previewSeparator")
-        preview_layout.addWidget(self._preview_separator)
+        self._preview_header = MessageHeader(
+            [self._reply_action, self._reply_all_action, self._forward_action, self._delete_action])
+        preview_layout.addWidget(self._preview_header)
 
         # Images blocked banner (hidden by default)
-        self._images_banner = QWidget()
-        banner_layout = QHBoxLayout(self._images_banner)
-        banner_layout.setContentsMargins(8, 6, 8, 6)
-        banner_layout.setSpacing(6)
-
-        banner_label = QLabel("Images blocked.")
-        banner_label.setStyleSheet("color: #856404; font-weight: 500;")
-        banner_layout.addWidget(banner_label)
-
-        # Modern link-style buttons
-        link_style = """
-            QPushButton {
-                background: none;
-                border: none;
-                color: #0066cc;
-                text-decoration: underline;
-                padding: 0 4px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                color: #004499;
-            }
-        """
-
-        self._load_images_btn = QPushButton("Load images")
-        self._load_images_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._load_images_btn.setStyleSheet(link_style)
-        self._load_images_btn.clicked.connect(self._load_images_once)
-        banner_layout.addWidget(self._load_images_btn)
-
-        self._trust_sender_btn = QPushButton("")
-        self._trust_sender_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._trust_sender_btn.setStyleSheet(link_style)
-        self._trust_sender_btn.clicked.connect(self._trust_sender)
-        banner_layout.addWidget(self._trust_sender_btn)
-
-        banner_layout.addStretch()
-        self._images_banner.setStyleSheet("background-color: #fff3cd; border: 1px solid #ffc107; border-radius: 4px;")
-        self._images_banner.hide()
+        self._images_banner = ImagesBanner(self._load_images_once, self._trust_sender)
         preview_layout.addWidget(self._images_banner)
 
         # Track current message data for image loading
@@ -1857,7 +1618,7 @@ class MailbenchWindow(QMainWindow):
         """Create the contacts view with folder panel, contact list, and detail view."""
         contacts_widget = QWidget()
         contacts_layout = QHBoxLayout(contacts_widget)
-        contacts_layout.setContentsMargins(5, 5, 5, 5)
+        contacts_layout.setContentsMargins(0, 0, 0, 0)
         contacts_layout.setSpacing(0)
 
         # Splitter for contacts panel and detail view
@@ -1902,10 +1663,8 @@ class MailbenchWindow(QMainWindow):
             self._ensure_items_loaded(module)
 
         # The mail actions would change messages that aren't visible
-        has_mail_actions = module in ('mail', 'contacts')
-        self._toolbar.setVisible(has_mail_actions)
         for shortcut in self._mail_shortcuts:
-            shortcut.setEnabled(has_mail_actions)
+            shortcut.setEnabled(module == 'mail')
 
     def _ensure_calendar_loaded(self):
         """Load the current account's calendars when they aren't shown yet."""
@@ -2094,40 +1853,24 @@ class MailbenchWindow(QMainWindow):
 
         # Permanent zoom indicator on the right side
         self._zoom_label = QLabel(f"Zoom: {self._preview_zoom}%")
-        self._zoom_label.setStyleSheet("padding: 0 10px; color: black;")
+        self._zoom_label.setStyleSheet("padding: 0 10px;")
         self._statusbar.addPermanentWidget(self._zoom_label)
 
     def _apply_theme(self):
-        """Apply theme - force light mode."""
-        app = QApplication.instance()
-
-        # Create explicit light palette
-        palette = QPalette()
-        palette.setColor(QPalette.ColorRole.Window, QColor("#f0f0f0"))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor("#000000"))
-        palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#f7f7f7"))
-        palette.setColor(QPalette.ColorRole.Text, QColor("#000000"))
-        palette.setColor(QPalette.ColorRole.Button, QColor("#f0f0f0"))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor("#000000"))
-        palette.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor("#0078d4"))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-        palette.setColor(QPalette.ColorRole.Link, QColor("#0066cc"))
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#808080"))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#ffffdc"))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#000000"))
-        # Disabled colors
-        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor("#808080"))
-        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#808080"))
-        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#808080"))
-        app.setPalette(palette)
-
-        self.setStyleSheet("")
-
-        # Delegate always uses light mode
-        self._message_delegate.set_dark_mode(False)
-        self._message_list.viewport().update()
+        """Show all windows in the light or dark colors."""
+        theme.set_dark(self._dark_mode)
+        QApplication.instance().setPalette(theme.palette())
+        self.setStyleSheet(theme.stylesheet())
+        update_icons(self)
+        for view in [self._calendar_view, *self._item_views.values()]:
+            view.update_colors()
+        if HAS_WEBENGINE:
+            # In the preview, an email being written, and message windows
+            for web_view in self.findChildren(QWebEngineView):
+                update_web_view(web_view)
+        # Painted parts
+        for widget in self.findChildren(QWidget):
+            widget.update()
 
     def _apply_font_size(self):
         """Apply font size to UI elements."""
@@ -2138,10 +1881,13 @@ class MailbenchWindow(QMainWindow):
 
         # Update message delegate
         self._message_delegate.set_font_size(self.font_size)
-        self._message_list.viewport().update()
+        self._message_list.scheduleDelayedItemsLayout()
 
-        # Update folder panel
         self._folder_panel.update_font()
+        self._contacts_panel.update_font()
+
+        # Widgets with a style sheet only take the new font when it's set again
+        self.setStyleSheet(theme.stylesheet())
 
     def eventFilter(self, obj, event):
         """Filter events for Ctrl+scroll zoom on child widgets."""
@@ -2209,30 +1955,25 @@ class MailbenchWindow(QMainWindow):
         elif self._theme_setting == "Light":
             return False
         else:  # System
-            # Detect system theme
-            app = QApplication.instance()
-            if app:
-                palette = app.palette()
-                # If window background is darker than text, it's dark mode
-                bg_lightness = palette.color(QPalette.ColorRole.Window).lightness()
-                return bg_lightness < 128
-            return False
+            return QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
 
-    def _apply_theme_setting(self, theme: str):
-        """Apply a theme setting - light mode only for now."""
-        self._theme_setting = "Light"
-        self._dark_mode = False
-        self._dark_mode_action.setChecked(False)
+    def _on_system_theme_changed(self, *_):
+        """Follow the desktop's colors, unless the user chose some."""
+        if self._theme_setting == "System":
+            self._apply_theme_setting("System")
+
+    def _apply_theme_setting(self, theme_name: str):
+        """Apply a theme setting: System, Light or Dark."""
+        self._theme_setting = theme_name
+        self._dark_mode = self._detect_dark_mode()
+        self._dark_mode_action.setChecked(self._dark_mode)
         self._apply_theme()
 
     def _toggle_dark_mode(self):
         """Toggle dark mode (switches between Light and Dark, ignoring System)."""
-        self._dark_mode = not self._dark_mode
-        # Update theme setting to match
-        self._theme_setting = "Dark" if self._dark_mode else "Light"
-        self.db.set_setting("theme", self._theme_setting)
-        self._dark_mode_action.setChecked(self._dark_mode)
-        self._apply_theme()
+        setting = "Light" if self._dark_mode else "Dark"
+        self.db.set_setting("theme", setting)
+        self._apply_theme_setting(setting)
 
     def _save_geometry(self):
         """Save window geometry and splitter positions."""
@@ -2284,7 +2025,8 @@ class MailbenchWindow(QMainWindow):
                 self.kerio_pool.connect(account_id, config)
                 self.after(0, lambda: self._on_connected(account_id, account['email'], True, None))
             except Exception as e:
-                self.after(0, lambda: self._on_connected(account_id, account['email'], False, str(e)))
+                # Python clears e before the callback runs
+                self.after(0, lambda err=str(e): self._on_connected(account_id, account['email'], False, err))
 
         threading.Thread(target=do_connect, daemon=True).start()
 
@@ -2511,9 +2253,11 @@ class MailbenchWindow(QMainWindow):
         self._full_sync_due = False
         self._full_sync_timer.stop()
         self._blocked_move_ids.clear()
+        if account_id != self._current_account_id:
+            self._module_switcher.set_badge('mail', 0)
         self._current_account_id = account_id
         self._current_folder_id = folder_id
-        self._on_inbox_visibility_changed()
+        self._update_unread_badge()
         self._message_model.clear()
         self._messages_by_id.clear()
         self._filter_entry.clear()
@@ -2524,11 +2268,8 @@ class MailbenchWindow(QMainWindow):
         self._message_delegate.set_show_recipients(show_recipients)
 
         # Clear preview pane and current message state
-        self._preview_from.setText("")
-        self._preview_to.setText("")
-        self._preview_cc.hide()
-        self._preview_subject.setText("")
-        self._preview_date.setText("")
+        self._preview_header.clear()
+        self._images_banner.hide()
         self._clear_attachments_display()
         if self._use_webengine:
             self._preview_body.setHtml("<html><body></body></html>")
@@ -2550,8 +2291,6 @@ class MailbenchWindow(QMainWindow):
         blocked_msgs = []
 
         def on_page(messages_data, total_items):
-            if not self._messages_by_id and not blocked_msgs:  # The newest ones
-                self._on_inbox_messages(account_id, folder_id, messages_data)
             page, blocked = self._split_blocked_messages(messages_data)
             blocked_msgs.extend(blocked)
             if self._message_model.rowCount() == 0 and not self._filter_entry.text():
@@ -2668,7 +2407,12 @@ class MailbenchWindow(QMainWindow):
         msg_data = self._messages_by_id.get(msg.item_id, {})
 
         def open_window(full_data):
-            win = MessageWindow(self, msg_data, full_data, False, account_id)
+            # Show the same images as the preview, where they may have been loaded for this message only
+            sender = msg_data.get('sender_email', '')
+            allow_images = bool(sender) and self.blocklist_manager.is_trusted_sender(sender)
+            if msg.item_id == self._current_message_id and self._remote_images_allowed:
+                allow_images = True
+            win = MessageWindow(self, msg_data, full_data, False, account_id, allow_images)
             win.show()
             self._message_windows.append(win)
 
@@ -2691,7 +2435,7 @@ class MailbenchWindow(QMainWindow):
         Only shows warnings - known contacts don't need an indicator.
         """
         if not sender_email:
-            self._sender_verification.hide()
+            self._preview_header.warning.hide()
             return
 
         sender_email_lower = sender_email.lower()
@@ -2726,41 +2470,25 @@ class MailbenchWindow(QMainWindow):
                 is_suspicious = True
                 suspicious_reason = "Display name contains a different email address - possible spoofing attempt"
 
-        # Build indicator - only show warnings, not positive indicators
+        # Only show warnings, not positive indicators
+        warning = self._preview_header.warning
         if is_suspicious:
-            # Red yield sign for suspicious sender
-            self._sender_verification.setText("⚠️")
-            self._sender_verification.setToolTip(suspicious_reason)
-            font = self._sender_verification.font()
-            font.setPointSize(16)
-            self._sender_verification.setFont(font)
-            self._sender_verification.setStyleSheet("color: #ff0000;")
-            self._sender_verification.setCursor(Qt.CursorShape.WhatsThisCursor)
-            self._sender_verification.show()
+            text, color = suspicious_reason, "DANGER"
         elif is_external and not is_known:
-            # Yellow/orange yield sign for unknown external sender
-            self._sender_verification.setText("⚠️")
-            self._sender_verification.setToolTip("External sender - not from your organization")
-            font = self._sender_verification.font()
-            font.setPointSize(16)
-            self._sender_verification.setFont(font)
-            self._sender_verification.setStyleSheet("color: #ff8c00;")
-            self._sender_verification.setCursor(Qt.CursorShape.WhatsThisCursor)
-            self._sender_verification.show()
+            text, color = "External sender - not from your organization", "WARNING"
         else:
-            # Known contact or internal sender - no indicator needed
-            self._sender_verification.hide()
-            self._sender_verification.setToolTip("")
+            warning.hide()
+            warning.setToolTip("")
+            return
+        set_icon(warning, "warning", color, size=18)
+        warning.setToolTip(text)
+        warning.setAccessibleName(text)
+        warning.setCursor(Qt.CursorShape.WhatsThisCursor)
+        warning.show()
 
     def _show_message_preview(self, msg: MessageData):
         """Show message in preview pane."""
-        sender = msg.sender_name
-        if msg.sender_email:
-            sender += f" <{msg.sender_email}>" if sender else msg.sender_email
-        self._preview_from.setText(f"From: {sender}")
-        self._preview_to.setText("To: Loading...")
-        self._preview_subject.setText(msg.subject)
-        self._preview_date.setText(msg.date_display)
+        self._preview_header.set_message(msg.sender_name, msg.sender_email, msg.subject, msg.date_received)
 
         # Update sender verification indicator
         self._update_sender_verification(msg.sender_email, msg.sender_name)
@@ -2797,24 +2525,7 @@ class MailbenchWindow(QMainWindow):
         # Store full data
         self._current_message_full_data = data
 
-        # Update To field
-        recipients = data.get('to', [])
-        if recipients:
-            if isinstance(recipients, list):
-                to_str = ", ".join(r.get('address', '') if isinstance(r, dict) else str(r) for r in recipients[:3])
-                if len(recipients) > 3:
-                    to_str += f" (+{len(recipients) - 3} more)"
-            else:
-                to_str = str(recipients)
-            self._preview_to.setText(f"To: {to_str}")
-
-        # Update CC field
-        cc = data.get('cc', '')
-        if cc:
-            self._preview_cc.setText(f"Cc: {cc}")
-            self._preview_cc.show()
-        else:
-            self._preview_cc.hide()
+        self._preview_header.recipients.set_recipients(data.get('to', ''), data.get('cc', ''))
 
         # Show attachments
         attachments = data.get('attachments', [])
@@ -2832,50 +2543,18 @@ class MailbenchWindow(QMainWindow):
         sender_trusted = self.blocklist_manager.is_trusted_sender(self._current_sender_email) if self._current_sender_email else False
         self._remote_images_allowed = sender_trusted
 
-        if self._use_webengine:
-            # WebEngineView handles HTML natively
-            if body_type == 'html':
-                # Sanitize HTML to prevent XSS attacks
-                body = sanitize_html(body)
-                # Block remote images unless sender is trusted
-                if not sender_trusted:
-                    original_body = body
-                    body = block_remote_images(body)
-                    # Check if any images were actually blocked
-                    self._images_blocked = (body != original_body)
-                # Inject sans-serif font style
-                font_style = "<style>body { font-family: sans-serif; } p { margin: 0.3em 0; } div { margin: 0; }</style>"
-                if body.lower().strip().startswith('<!doctype') or body.lower().strip().startswith('<html'):
-                    # Insert style after <head> or <html> tag
-                    for tag in ['<head>', '<HEAD>', '<html>', '<HTML>']:
-                        if tag in body:
-                            body = body.replace(tag, tag + font_style, 1)
-                            break
-                else:
-                    body = f"<html><head>{font_style}</head><body>{body}</body></html>"
-                self._preview_body.setHtml(body)
-            else:
-                # Convert plain text to HTML
-                escaped_body = body.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
-                self._preview_body.setHtml(f"<html><body><pre style='white-space: pre-wrap; font-family: sans-serif;'>{escaped_body}</pre></body></html>")
+        subject = self._preview_header.subject.text()
+        if body_type == 'html':
+            body, self._images_blocked = display_html(body, subject, sender_trusted, fold=self._use_webengine)
+            self._preview_body.setHtml(body)
+        elif self._use_webengine:
+            self._preview_body.setHtml(display_text(body, subject))
         else:
-            # QTextEdit fallback
-            if body_type == 'html':
-                # Sanitize HTML to prevent XSS attacks
-                body = sanitize_html(body)
-                # Block remote images unless sender is trusted
-                if not sender_trusted:
-                    original_body = body
-                    body = block_remote_images(body)
-                    self._images_blocked = (body != original_body)
-                self._preview_body.setHtml(body)
-            else:
-                self._preview_body.setPlainText(body)
+            self._preview_body.setPlainText(body)
 
         # Show/hide images blocked banner
         if self._images_blocked:
-            self._trust_sender_btn.setText(f"Always Load from {self._current_sender_email}")
-            self._images_banner.show()
+            self._images_banner.show_for(self._current_sender_email)
         else:
             self._images_banner.hide()
 
@@ -2889,21 +2568,9 @@ class MailbenchWindow(QMainWindow):
         if not self._current_body_html:
             return
 
-        # Re-render with images (sanitize but don't block)
-        body = sanitize_html(self._current_body_html)
-
-        if self._use_webengine:
-            font_style = "<style>body { font-family: sans-serif; } p { margin: 0.3em 0; } div { margin: 0; }</style>"
-            if body.lower().strip().startswith('<!doctype') or body.lower().strip().startswith('<html'):
-                for tag in ['<head>', '<HEAD>', '<html>', '<HTML>']:
-                    if tag in body:
-                        body = body.replace(tag, tag + font_style, 1)
-                        break
-            else:
-                body = f"<html><head>{font_style}</head><body>{body}</body></html>"
-            self._preview_body.setHtml(body)
-        else:
-            self._preview_body.setHtml(body)
+        subject = self._preview_header.subject.text()
+        self._preview_body.setHtml(
+            display_html(self._current_body_html, subject, True, fold=self._use_webengine)[0])
 
         self._images_banner.hide()
         self._images_blocked = False
@@ -2921,7 +2588,7 @@ class MailbenchWindow(QMainWindow):
         # Sync to server
         self.sync_manager.mark_as_read(
             self._current_account_id, item_id, True,
-            callback=lambda s, e: None  # Silent callback
+            callback=self._update_unread_badge
         )
 
         # Update in local cache
@@ -2935,42 +2602,17 @@ class MailbenchWindow(QMainWindow):
         if not self._current_sender_email:
             return
 
-        self.blocklist_manager.add_trusted_sender(self._current_sender_email)
-        self._statusbar.showMessage(f"Added {self._current_sender_email} to trusted senders (synced)")
+        self.trust_sender(self._current_sender_email)
         self._load_images_once()
+
+    def trust_sender(self, email: str):
+        """Always load images in emails from an address."""
+        self.blocklist_manager.add_trusted_sender(email)
+        self._statusbar.showMessage(f"Added {email} to trusted senders (synced)")
 
     def _clear_attachments_display(self):
         """Clear attachments display."""
-        while self._attachments_layout.count():
-            child = self._attachments_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-
-    def _get_file_icon(self, filename: str) -> str:
-        """Get an icon character based on file extension."""
-        ext = os.path.splitext(filename.lower())[1]
-        if ext in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.svg'}:
-            return "🖼"
-        elif ext in {'.pdf'}:
-            return "📄"
-        elif ext in {'.doc', '.docx', '.odt', '.rtf'}:
-            return "📝"
-        elif ext in {'.xls', '.xlsx', '.ods', '.csv'}:
-            return "📊"
-        elif ext in {'.ppt', '.pptx', '.odp'}:
-            return "📽"
-        elif ext in {'.zip', '.rar', '.7z', '.tar', '.gz'}:
-            return "📦"
-        elif ext in {'.mp3', '.wav', '.ogg', '.flac', '.m4a'}:
-            return "🎵"
-        elif ext in {'.mp4', '.avi', '.mkv', '.mov', '.webm'}:
-            return "🎬"
-        elif ext in {'.txt', '.log'}:
-            return "📃"
-        elif ext in {'.exe', '.msi', '.bat', '.cmd'}:
-            return "⚙"
-        else:
-            return "📎"
+        self._preview_header.attachments.set_cards([])
 
     def _format_file_size(self, size_bytes: int) -> str:
         """Format file size in human-readable form."""
@@ -2983,153 +2625,36 @@ class MailbenchWindow(QMainWindow):
 
     def _show_attachments(self, attachments: list):
         """Show attachments in preview header with card-style display."""
-        self._clear_attachments_display()
+        self._preview_header.attachments.set_cards(
+            [self.create_received_attachment_card(att, self._current_account_id, self) for att in attachments])
 
-        if not attachments:
-            return
+    def create_received_attachment_card(self, attachment: dict, account_id: int, window: QWidget) -> QWidget:
+        """Create a card for an attachment of a received email. Its dialogs belong to the given window."""
+        def open_file():
+            self._open_attachment_direct(attachment, account_id, window)
 
-        is_dark = self.db.get_setting("dark_mode", "0") == "1"
+        return create_attachment_card(
+            attachment.get('name', 'attachment'), self._format_file_size(attachment.get('size', 0)),
+            [("Open", open_file),
+             ("Save As...", lambda: self._save_attachment_direct(attachment, account_id, window))],
+            on_click=open_file)
 
-        # Header
-        count = len(attachments)
-        header = QLabel(f"{count} Attachment{'s' if count > 1 else ''}")
-        header_color = "#999" if is_dark else "#666"
-        header.setStyleSheet(f"font-weight: bold; color: {header_color};")
-        self._attachments_layout.addWidget(header)
-
-        # Cards container
-        cards_widget = QWidget()
-        cards_layout = QHBoxLayout(cards_widget)
-        cards_layout.setContentsMargins(0, 0, 0, 0)
-        cards_layout.setSpacing(10)
-
-        for att in attachments:
-            card = self._create_preview_attachment_card(att, is_dark)
-            cards_layout.addWidget(card)
-
-        cards_layout.addStretch()
-        self._attachments_layout.addWidget(cards_widget)
-
-    def _create_preview_attachment_card(self, attachment: dict, is_dark: bool) -> QWidget:
-        """Create a card widget for an attachment in preview pane."""
-        card = QFrame()
-        card.setFrameShape(QFrame.Shape.NoFrame)
-        card.setObjectName("attachCard")
-
-        if is_dark:
-            card.setStyleSheet("""
-                QFrame#attachCard {
-                    background-color: #3c3f41;
-                    border: 1px solid #555;
-                    border-radius: 4px;
-                }
-                QFrame#attachCard:hover {
-                    background-color: #4c5052;
-                    border: 1px solid #666;
-                }
-            """)
-        else:
-            card.setStyleSheet("""
-                QFrame#attachCard {
-                    background-color: #f5f5f5;
-                    border: 1px solid #ddd;
-                    border-radius: 4px;
-                }
-                QFrame#attachCard:hover {
-                    background-color: #e8e8e8;
-                    border: 1px solid #ccc;
-                }
-            """)
-
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(8)
-
-        # Icon
-        name = attachment.get('name', 'attachment')
-        icon_label = QLabel(self._get_file_icon(name))
-        icon_label.setStyleSheet("font-size: 24px; background: transparent; border: none;")
-        layout.addWidget(icon_label)
-
-        # Name and size
-        info_widget = QWidget()
-        info_widget.setStyleSheet("background: transparent; border: none;")
-        info_layout = QVBoxLayout(info_widget)
-        info_layout.setContentsMargins(0, 0, 0, 0)
-        info_layout.setSpacing(0)
-
-        # Truncate long names
-        display_name = name
-        if len(display_name) > 25:
-            display_name = display_name[:22] + "..."
-
-        name_label = QLabel(display_name)
-        name_label.setStyleSheet("font-weight: 500; background: transparent; border: none;")
-        name_label.setToolTip(name)
-        info_layout.addWidget(name_label)
-
-        # Size
-        size = attachment.get('size', 0)
-        size_label = QLabel(self._format_file_size(size))
-        size_color = "#777" if is_dark else "#888"
-        size_label.setStyleSheet(f"color: {size_color}; font-size: 11px; background: transparent; border: none;")
-        info_layout.addWidget(size_label)
-
-        layout.addWidget(info_widget)
-
-        # Menu button with dropdown
-        menu_btn = QToolButton()
-        menu_btn.setText("▼")
-        menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu_btn.setFixedSize(24, 24)
-
-        btn_style = f"""
-            QToolButton {{
-                background: transparent;
-                border: none;
-                font-size: 10px;
-                color: {'#888' if is_dark else '#666'};
-            }}
-            QToolButton:hover {{
-                background-color: {'#4c5052' if is_dark else '#ddd'};
-                border-radius: 4px;
-            }}
-            QToolButton::menu-indicator {{
-                image: none;
-            }}
-        """
-        menu_btn.setStyleSheet(btn_style)
-
-        menu = QMenu(menu_btn)
-
-        # For preview, offer Open and Save
-        open_action = menu.addAction("📂 Open")
-        open_action.triggered.connect(lambda checked, a=attachment: self._open_attachment_direct(a))
-
-        save_action = menu.addAction("💾 Save As...")
-        save_action.triggered.connect(lambda checked, a=attachment: self._save_attachment_direct(a))
-
-        menu_btn.setMenu(menu)
-        layout.addWidget(menu_btn)
-
-        return card
-
-    def _open_attachment_direct(self, attachment: dict):
+    def _open_attachment_direct(self, attachment: dict, account_id: int, window: QWidget):
         """Open attachment directly without prompting."""
         name = attachment.get('name', 'attachment')
         url = attachment.get('url', '')
 
-        if not url or not self._current_account_id:
+        if not url or not account_id:
             return
 
-        session = self.kerio_pool.get_session(self._current_account_id)
+        session = self.kerio_pool.get_session(account_id)
         if not session:
             return
 
         # Check for dangerous file types
         is_dangerous, warning = self._get_attachment_warning(name)
         if is_dangerous:
-            msg = QMessageBox(self)
+            msg = QMessageBox(window)
             msg.setWindowTitle("Security Warning")
             msg.setIcon(QMessageBox.Icon.Warning)
             msg.setText(f"Warning: {name}")
@@ -3170,15 +2695,15 @@ class MailbenchWindow(QMainWindow):
                 pass
             return os.path.join(os.path.expanduser("~"), "Downloads")
 
-    def _save_attachment_direct(self, attachment: dict):
+    def _save_attachment_direct(self, attachment: dict, account_id: int, window: QWidget):
         """Save attachment directly without prompting."""
         name = attachment.get('name', 'attachment')
         url = attachment.get('url', '')
 
-        if not url or not self._current_account_id:
+        if not url or not account_id:
             return
 
-        session = self.kerio_pool.get_session(self._current_account_id)
+        session = self.kerio_pool.get_session(account_id)
         if not session:
             return
 
@@ -3186,7 +2711,7 @@ class MailbenchWindow(QMainWindow):
         default_dir = self._get_default_downloads_dir()
         default_path = os.path.join(default_dir, name)
 
-        save_path, _ = QFileDialog.getSaveFileName(self, "Save Attachment", default_path)
+        save_path, _ = QFileDialog.getSaveFileName(window, "Save Attachment", default_path)
         if save_path:
             full_url = f"https://{session.config.server}{url}"
             self._save_attachment(full_url, save_path, session)
@@ -3470,12 +2995,8 @@ class MailbenchWindow(QMainWindow):
 
     def _clear_preview(self):
         """Clear the message preview pane."""
-        self._preview_from.setText("From:")
-        self._sender_verification.hide()
-        self._preview_to.setText("To:")
-        self._preview_cc.hide()
-        self._preview_subject.setText("")
-        self._preview_date.setText("")
+        self._preview_header.clear()
+        self._images_banner.hide()
         if self._use_webengine:
             self._preview_body.setHtml("<html><body></body></html>")
         else:
@@ -3498,7 +3019,7 @@ class MailbenchWindow(QMainWindow):
                 self._message_model.update_message(msg.item_id, is_read=is_read)
                 self.sync_manager.mark_as_read(
                     self._current_account_id, msg.item_id, is_read,
-                    callback=lambda s, e: None
+                    callback=self._update_unread_badge
                 )
 
     def _toggle_flag_selected(self, flagged: bool):
@@ -3696,7 +3217,8 @@ class MailbenchWindow(QMainWindow):
             'to': full_data.get('to', ''),
             'body': full_data.get('body', ''),
             'body_type': full_data.get('body_type', 'text'),
-            'allow_remote_images': self._remote_images_allowed
+            'allow_remote_images': self._remote_images_allowed,
+            'attachments': full_data.get('attachments', [])
         }
 
         self._show_compose(forward=forward_data)
@@ -3810,11 +3332,8 @@ class MailbenchWindow(QMainWindow):
             else:
                 # No messages left, clear preview
                 self._current_message_id = None
-                self._preview_from.setText("From:")
-                self._preview_to.setText("To:")
-                self._preview_cc.hide()
-                self._preview_subject.setText("")
-                self._preview_date.setText("")
+                self._preview_header.clear()
+                self._images_banner.hide()
                 if self._use_webengine:
                     self._preview_body.setHtml("<html><body></body></html>")
                 else:
@@ -3838,6 +3357,10 @@ class MailbenchWindow(QMainWindow):
         if self._current_account_id not in self.connected_accounts:
             return
 
+        if self._headings_day != date.today():  # "Today" is now "Yesterday"
+            self._headings_day = date.today()
+            self._message_list.scheduleDelayedItemsLayout()
+
         # Periodic folder sync (every 30 refreshes = 5 minutes)
         self._refresh_count += 1
         if self._refresh_count >= 30:
@@ -3846,9 +3369,9 @@ class MailbenchWindow(QMainWindow):
             self._full_sync_due = True
 
         self._refresh_messages()
-        self._check_inbox()
+        self._update_unread_badge()
 
-    # ==================== New Mail Badge ====================
+    # ==================== Unread Mail Badge ====================
 
     def _get_inbox_id(self, account_id: int) -> Optional[str]:
         """Get an account's inbox. Kept, as the folder table is empty during a sync."""
@@ -3858,43 +3381,22 @@ class MailbenchWindow(QMainWindow):
                     self._inbox_ids[account_id] = folder['folder_id']
         return self._inbox_ids.get(account_id)
 
-    def _is_inbox_visible(self) -> bool:
-        return (self._content_stack.currentWidget() is self._mail_widget and
-                self._current_folder_id is not None and
-                self._current_folder_id == self._get_inbox_id(self._current_account_id))
-
-    def _check_inbox(self):
-        """Look for new mail while another folder is open. An open inbox is refreshed already."""
+    def _update_unread_badge(self, *_):
+        """Show how many messages in the current account's inbox are unread."""
         account_id = self._current_account_id
+        self._unread_check += 1
+        check = self._unread_check
         inbox_id = self._get_inbox_id(account_id)
-        if not inbox_id or inbox_id == self._current_folder_id:
+        if not inbox_id or account_id not in self.connected_accounts:
             return
 
-        def on_synced(success, error=None, messages_data=None, total_items=0):
-            if success and messages_data is not None and (messages_data or not total_items):
-                self._on_inbox_messages(account_id, inbox_id, messages_data)
+        def on_counted(success, error=None, count=0):
+            if success and check == self._unread_check:
+                self._module_switcher.set_badge('mail', count)
 
-        self.sync_manager.sync_messages(account_id, inbox_id, limit=self.sync_manager.FIRST_PAGE_SIZE,
-                                        callback=on_synced)
-
-    def _on_inbox_messages(self, account_id: int, folder_id: str, messages: list[dict]):
-        """Count the new ones if these are the newest messages of the current account's inbox."""
-        if account_id != self._current_account_id or folder_id != self._get_inbox_id(account_id):
-            return
-        if account_id != self._new_mail_account_id:
-            self._new_mail_account_id = account_id
-            self._new_mail = NewMailTracker()
-        if self._junk_folder_id:
-            # These go to Junk
-            messages = [m for m in messages if not self.blocklist_manager.is_blocked(m.get('sender_email', ''))[0]]
-        self._new_mail.update(messages, self._is_inbox_visible())
-        self._module_switcher.set_badge('mail', self._new_mail.count)
-
-    def _on_inbox_visibility_changed(self, *_):
-        """Clear the badge once the user looks at the inbox."""
-        if self._is_inbox_visible():
-            self._new_mail.mark_seen()
-            self._module_switcher.set_badge('mail', 0)
+        # Messages from blocked senders go to Junk
+        is_blocked = (lambda sender: self.blocklist_manager.is_blocked(sender)[0]) if self._junk_folder_id else None
+        self.sync_manager.count_unread(account_id, inbox_id, is_blocked, on_counted)
 
     def _full_check_mail(self):
         """Check the whole current folder for changes."""
@@ -3929,7 +3431,6 @@ class MailbenchWindow(QMainWindow):
             if not messages_data and total_items:
                 return  # Inconsistent response, don't clear the list
 
-            self._on_inbox_messages(account_id, folder_id, messages_data)
             count = len(messages_data)
             complete = full or (count < self.sync_manager.FIRST_PAGE_SIZE and count >= total_items)
             if complete:

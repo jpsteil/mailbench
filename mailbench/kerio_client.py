@@ -156,6 +156,16 @@ class KerioSession:
         except Exception:
             return ""
 
+    def download_attachment(self, url: str, filename: str) -> bytes:
+        """Download an attachment of a received email. Raises an exception if that fails."""
+        response = self.session.get(f"https://{self.config.server}{url}",
+                                    headers={"X-Token": self.token} if self.token else {}, timeout=60)
+        response.raise_for_status()
+        is_page = response.headers.get("Content-Type", "").lower().startswith("text/html")
+        if is_page and not filename.lower().endswith((".html", ".htm")):
+            raise KerioError("The server sent a web page instead of the file")
+        return response.content
+
     def upload_attachment(self, filename: str, content: bytes, content_type: str = None) -> tuple[Optional[str], Optional[str]]:
         """Upload an attachment file and return the attachment ID.
 
@@ -172,6 +182,8 @@ class KerioSession:
         """
         if not content_type:
             content_type = "application/octet-stream"
+        for character in '\r\n"':  # Would break the headers
+            filename = filename.replace(character, "_")
 
         upload_url = f"https://{self.config.server}/webmail/api/jsonrpc/attachment-upload/"
 
@@ -194,7 +206,11 @@ class KerioSession:
 
         multipart_body = b'\r\n'.join(body)
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
-        headers["Content-Description"] = filename
+        try:
+            filename.encode("latin-1")
+            headers["Content-Description"] = filename
+        except UnicodeEncodeError:  # Like a long dash, which can't be sent as a plain header
+            headers["Content-Description"] = filename.encode("utf-8")
 
         try:
             response = self.session.post(
@@ -584,6 +600,9 @@ class SyncManager:
                 # Handle inline attachments (images with contentId)
                 # Replace cid: references with actual URLs
                 attachments = msg.get("attachments", [])
+                # Some programs give every file a contentId, so check which ones the body really shows
+                inline_ids = {att["contentId"] for att in attachments
+                              if att.get("contentId") and f'cid:{att["contentId"]}' in (body or "")}
                 session = self.pool.get_session(account_id)
                 if session and attachments and body:
                     base_url = f"https://{session.config.server}"
@@ -610,7 +629,7 @@ class SyncManager:
                 display_attachments = []
                 for att in attachments:
                     # Skip inline attachments (they're shown in HTML body)
-                    if att.get("contentId"):
+                    if att.get("contentId") in inline_ids:
                         continue
                     display_attachments.append({
                         "id": att.get("id", ""),
@@ -634,6 +653,29 @@ class SyncManager:
 
             except Exception as e:
                 self._ui_callback(callback, False, str(e), None)
+
+        self.executor.submit(do_fetch)
+
+    def fetch_attachments(self, account_id: int, files: List[dict], on_file: Callable, on_done: Callable,
+                          should_stop: Callable):
+        """Download attachments one after another, to leave the other workers for the rest.
+
+        Calls on_file(index, content, error) for each one, and on_done() at the end.
+        """
+        def do_fetch():
+            for i, file in enumerate(files):
+                if self._shutdown or should_stop():
+                    return
+                content = error = None
+                try:
+                    session = self.pool.get_session(account_id)
+                    if not session:
+                        raise KerioError("Account not connected")
+                    content = session.download_attachment(file.get("url", ""), file.get("name", ""))
+                except Exception as e:
+                    error = str(e) or type(e).__name__
+                self._ui_callback(on_file, i, content, error)
+            self._ui_callback(on_done)
 
         self.executor.submit(do_fetch)
 
@@ -689,6 +731,33 @@ class SyncManager:
                     self._ui_callback(callback, False, None)
 
         self.executor.submit(do_fetch)
+
+    def count_unread(self, account_id: int, folder_id: str, is_blocked: Optional[Callable], callback: Callable):
+        """Count the unread messages in a folder, without those from blocked senders among the newest.
+
+        is_blocked gets a sender's address. None counts all senders.
+        """
+        def do_count():
+            try:
+                session = self.pool.get_session(account_id)
+                if not session:
+                    self._ui_callback(callback, False, "Account not connected")
+                    return
+
+                folders = session.call("Folders.get").get("list", [])
+                count = next((f.get("messageUnread") for f in folders if f.get("id") == folder_id), None)
+                if count is None or (count and is_blocked):
+                    newest, _ = self._query_message_list(session, folder_id, 0, self.FIRST_PAGE_SIZE)
+                    unread = [m for m in newest if not m["is_read"]]
+                    if count is None:  # The server doesn't tell
+                        count = len(unread)
+                    if is_blocked:
+                        count -= sum(1 for m in unread if is_blocked(m["sender_email"]))
+                self._ui_callback(callback, True, None, max(0, count))
+            except Exception as e:
+                self._ui_callback(callback, False, str(e))
+
+        self.executor.submit(do_count)
 
     def mark_as_read(self, account_id: int, item_id: str, is_read: bool = True,
                      callback: Optional[Callable] = None):

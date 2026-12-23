@@ -11,46 +11,10 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QFrame, QFormLayout, QGridLayout,
     QSizePolicy, QMessageBox
 )
-from PySide6.QtGui import QFont, QPainter, QColor, QPen
+from PySide6.QtGui import QFont
 
-
-class AvatarWidget(QWidget):
-    """Circular avatar with initials."""
-
-    def __init__(self, size=80, parent=None):
-        super().__init__(parent)
-        self._size = size
-        self._initials = ""
-        self._color = QColor("#4a90d9")
-        self.setFixedSize(size, size)
-
-    def set_initials(self, name: str):
-        """Set initials from a name."""
-        if not name:
-            self._initials = ""
-        else:
-            parts = name.split()
-            if len(parts) >= 2:
-                self._initials = parts[0][0].upper() + parts[-1][0].upper()
-            elif parts:
-                self._initials = parts[0][0].upper()
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # Draw circle
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._color)
-        painter.drawEllipse(0, 0, self._size, self._size)
-
-        # Draw initials
-        painter.setPen(Qt.GlobalColor.white)
-        font = QFont("sans-serif", self._size // 3, QFont.Weight.Bold)
-        painter.setFont(font)
-        painter.drawText(0, 0, self._size, self._size,
-                        Qt.AlignmentFlag.AlignCenter, self._initials)
+from mailbench import theme
+from mailbench.views.widgets import Avatar
 
 
 class MultiValueEditor(QWidget):
@@ -107,19 +71,19 @@ class MultiValueEditor(QWidget):
         line_edit = QLineEdit(value)
         line_edit.setPlaceholderText(placeholder)
         line_edit.setReadOnly(not self._edit_mode)
-        line_edit.textChanged.connect(self.valueChanged.emit)
+        line_edit.textChanged.connect(lambda: self.valueChanged.emit())
         row.addWidget(line_edit, 1)
 
         # Type label (work, home, etc.)
         type_label = QLabel(entry.get("type", "work").capitalize())
-        type_label.setStyleSheet("color: gray; font-size: 10pt;")
+        theme.set_role(type_label, "muted")
         row.addWidget(type_label)
 
         # Remove button (only in edit mode)
         remove_btn = None
         if self._edit_mode:
-            remove_btn = QPushButton("-")
-            remove_btn.setFixedSize(24, 24)
+            remove_btn = theme.make_compact(QPushButton("-"))
+            remove_btn.setFixedSize(28, 28)
             remove_btn.clicked.connect(lambda: self._remove_entry(line_edit))
             row.addWidget(remove_btn)
 
@@ -181,14 +145,15 @@ class ContactDetailView(QWidget):
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        theme.make_panel(self, "contentPanel")
+        layout.setContentsMargins(20, 20, 20, 12)
         layout.setSpacing(16)
 
         # Header with avatar and name
         header = QHBoxLayout()
         header.setSpacing(16)
 
-        self._avatar = AvatarWidget(80)
+        self._avatar = Avatar(72)
         header.addWidget(self._avatar)
 
         name_layout = QVBoxLayout()
@@ -205,7 +170,7 @@ class ContactDetailView(QWidget):
         name_layout.addWidget(self._name_edit)
 
         self._company_label = QLabel()
-        self._company_label.setStyleSheet("color: gray; font-size: 12pt;")
+        theme.set_role(self._company_label, "muted")
         name_layout.addWidget(self._company_label)
 
         header.addLayout(name_layout, 1)
@@ -223,7 +188,7 @@ class ContactDetailView(QWidget):
         self._new_msg_btn.clicked.connect(self._compose_new_message)
         btn_layout.addWidget(self._new_msg_btn)
 
-        self._save_btn = QPushButton("Save")
+        self._save_btn = theme.make_primary(QPushButton("Save"))
         self._save_btn.clicked.connect(self._save_contact)
         self._save_btn.hide()
         btn_layout.addWidget(self._save_btn)
@@ -234,7 +199,7 @@ class ContactDetailView(QWidget):
         btn_layout.addWidget(self._cancel_btn)
 
         self._delete_btn = QPushButton("Delete")
-        self._delete_btn.setStyleSheet("color: red;")
+        theme.set_role(self._delete_btn, "danger")
         self._delete_btn.clicked.connect(self._delete_contact)
         self._delete_btn.hide()
         btn_layout.addWidget(self._delete_btn)
@@ -247,7 +212,7 @@ class ContactDetailView(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
 
-        scroll_content = QWidget()
+        scroll_content = theme.make_panel(QWidget(), "contentPanel")
         self._form_layout = QVBoxLayout(scroll_content)
         self._form_layout.setContentsMargins(0, 0, 0, 0)
         self._form_layout.setSpacing(16)
@@ -318,15 +283,15 @@ class ContactDetailView(QWidget):
     def _add_section(self, title: str):
         """Add a section header to the form."""
         label = QLabel(title)
-        label.setFont(QFont("sans-serif", 11, QFont.Weight.Bold))
-        label.setStyleSheet("color: #333; margin-top: 8px;")
+        label.setStyleSheet("font-weight: 600; margin-top: 8px;")
+        theme.set_role(label, "muted")
         self._form_layout.addWidget(label)
 
     def _show_empty_state(self):
         """Show empty state when no contact selected."""
         self._name_label.setText("Select a contact")
         self._company_label.setText("")
-        self._avatar.set_initials("")
+        self._avatar.set_person("")
         self._edit_btn.hide()
         self._new_msg_btn.hide()
 
@@ -351,7 +316,6 @@ class ContactDetailView(QWidget):
 
         self._name_label.setText(name if name else "(No Name)")
         self._name_edit.setText(name)
-        self._avatar.set_initials(name)
 
         # Company
         company = self._contact.get("company", "") or ""
@@ -373,6 +337,8 @@ class ContactDetailView(QWidget):
             except (json.JSONDecodeError, TypeError):
                 emails = []
         self._email_editor.set_values(emails)
+        first = emails[0] if emails else ""
+        self._avatar.set_person(name, first.get("address", "") if isinstance(first, dict) else str(first))
 
         # Phones
         phones = self._contact.get("phone_numbers", [])

@@ -7,16 +7,11 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QScrollArea, QToolTip, QVBoxLayout, QWidget
 
+from mailbench import theme
 from mailbench.calendar_data import (
     DAY, CalendarEvent, assign_columns, assign_lanes, format_time
 )
 
-LINE = QColor("#dcdcdc")
-FAINT_LINE = QColor("#f0f0f0")
-MUTED = QColor("#777777")
-OTHER_MONTH = QColor("#fafafa")
-TODAY = QColor("#1a73e8")
-TODAY_FILL = QColor("#eef4fe")
 NOW = QColor("#d93025")
 
 
@@ -34,7 +29,7 @@ class EventCanvas(QWidget):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._events: list[CalendarEvent] = []
-        self._color_of: Callable[[CalendarEvent], QColor] = lambda event: TODAY
+        self._color_of: Callable[[CalendarEvent], QColor] = lambda event: QColor(theme.ACCENT)
         self._selected_id: Optional[str] = None
         self._hits: list[tuple[QRectF, CalendarEvent]] = []
         self._day_hits: list[tuple[QRectF, date]] = []
@@ -118,22 +113,21 @@ class EventCanvas(QWidget):
 
         if filled:
             light = tentative or event.is_cancelled
-            painter.setPen(QPen(color.darker(160) if selected else color if light else Qt.GlobalColor.white,
+            painter.setPen(QPen(color.darker(160) if selected else color if light else QColor(theme.SURFACE),
                                 2 if selected else 1))
-            painter.setBrush(color.lighter(100) if not light else QColor("white"))
+            painter.setBrush(color.lighter(100) if not light else QColor(theme.SURFACE))
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
-            dark_text = light or color.lightnessF() > 0.62
-            painter.setPen(QColor("#222222") if dark_text else QColor("white"))
+            painter.setPen(QColor(theme.TEXT if light else "#222222" if color.lightnessF() > 0.62 else "white"))
         else:
             if selected:
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#dfe8f7"))
+                painter.setBrush(QColor(theme.ACCENT_PALE))
                 painter.drawRoundedRect(rect, 3, 3)
             painter.setPen(QPen(color, 1.5))
-            painter.setBrush(QColor("white") if tentative else color)
+            painter.setBrush(QColor(theme.SURFACE) if tentative else color)
             painter.drawEllipse(QPointF(rect.left() + 7, rect.center().y()), 3, 3)
             text_rect.setLeft(rect.left() + 14)
-            painter.setPen(QColor("#222222"))
+            painter.setPen(QColor(theme.TEXT))
 
         font = QFont(self.font())
         font.setStrikeOut(event.is_cancelled)
@@ -161,9 +155,9 @@ class EventCanvas(QWidget):
             width = QFontMetrics(self.font()).horizontalAdvance(text) + 14
             pill = QRectF(rect.center().x() - width / 2, rect.top() + 1, width, rect.height() - 2)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(TODAY)
+            painter.setBrush(QColor(theme.ACCENT))
             painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
-        painter.setPen(QColor("white") if today else MUTED if muted else QColor("#222222"))
+        painter.setPen(QColor("white") if today else QColor(theme.MUTED) if muted else QColor(theme.TEXT))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
 
@@ -200,14 +194,14 @@ class MonthView(EventCanvas):
     def paintEvent(self, _):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), Qt.GlobalColor.white)
+        painter.fillRect(self.rect(), QColor(theme.SURFACE))
         self._hits.clear()
         self._day_hits.clear()
         header, column_width, row_height = self._geometry()
         line = QFontMetrics(self.font()).height() + 4
         today = date.today()
 
-        painter.setPen(MUTED)
+        painter.setPen(QColor(theme.MUTED))
         for column in range(7):
             painter.drawText(QRectF(column * column_width, 0, column_width, header),
                              Qt.AlignmentFlag.AlignCenter, f"{self._first + column * DAY:%a}")
@@ -219,8 +213,8 @@ class MonthView(EventCanvas):
                 day = week_start + column * DAY
                 cell = QRectF(column * column_width, top, column_width, row_height)
                 if day.month != self._month:
-                    painter.fillRect(cell, OTHER_MONTH)
-                painter.setPen(LINE)
+                    painter.fillRect(cell, QColor(theme.OTHER_MONTH))
+                painter.setPen(QColor(theme.LINE))
                 painter.drawLine(cell.topLeft(), cell.topRight())
                 if column:
                     painter.drawLine(cell.topLeft(), cell.bottomLeft())
@@ -252,7 +246,7 @@ class MonthView(EventCanvas):
                     rect = QRectF(column * column_width + 3, top + line + 3 + fitting * line,
                                   column_width - 6, line - 2)
                     self._day_hits.append((rect, week_start + column * DAY))
-                    painter.setPen(MUTED)
+                    painter.setPen(QColor(theme.MUTED))
                     painter.drawText(rect.adjusted(5, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter,
                                      f"+{count} more")
 
@@ -304,7 +298,7 @@ class DayHeader(_DayColumns):
     def paintEvent(self, _):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), Qt.GlobalColor.white)
+        painter.fillRect(self.rect(), QColor(theme.SURFACE))
         self._hits.clear()
         self._day_hits.clear()
         gutter, column_width = self.gutter(), self._column_width()
@@ -315,7 +309,7 @@ class DayHeader(_DayColumns):
             rect = QRectF(gutter + column * column_width, 2, column_width, line + 2)
             self._day_hits.append((rect, day))
             self._paint_day_number(painter, rect, f"{day:%a} {day.day}", day == date.today(), False)
-        painter.setPen(MUTED)
+        painter.setPen(QColor(theme.MUTED))
         painter.drawText(QRectF(0, line + 7, gutter - 6, line), Qt.AlignmentFlag.AlignRight, "all day")
 
         hidden = [0] * self._days
@@ -335,9 +329,9 @@ class DayHeader(_DayColumns):
             if count:
                 rect = QRectF(gutter + column * column_width + 2, line + 7 + fitting * line,
                               column_width - 4, line - 2)
-                painter.setPen(MUTED)
+                painter.setPen(QColor(theme.MUTED))
                 painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter, f"  +{count} more")
-        painter.setPen(LINE)
+        painter.setPen(QColor(theme.LINE))
         painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
 
 
@@ -404,7 +398,7 @@ class HoursView(_DayColumns):
     def paintEvent(self, _):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), Qt.GlobalColor.white)
+        painter.fillRect(self.rect(), QColor(theme.SURFACE))
         self._hits.clear()
         gutter, column_width = self.gutter(), self._column_width()
         now = datetime.now()
@@ -413,20 +407,20 @@ class HoursView(_DayColumns):
 
         if show_now and self._days > 1:
             painter.fillRect(QRectF(gutter + today_column * column_width, 0, column_width, self.height()),
-                             TODAY_FILL)
+                             QColor(theme.TODAY_FILL))
         for hour in range(24):
             y = self.y_of(hour * 60)
-            painter.setPen(FAINT_LINE)
+            painter.setPen(QColor(theme.FAINT_LINE))
             painter.drawLine(QPointF(gutter, y + self._hour_height / 2),
                              QPointF(self.width(), y + self._hour_height / 2))
             if hour:
-                painter.setPen(LINE)
+                painter.setPen(QColor(theme.LINE))
                 painter.drawLine(QPointF(gutter, y), QPointF(self.width(), y))
-                painter.setPen(MUTED)
+                painter.setPen(QColor(theme.MUTED))
                 label = f"{(hour - 1) % 12 + 1} {'AM' if hour < 12 else 'PM'}"
                 painter.drawText(QRectF(0, y - 12, gutter - 6, 24),
                                  Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
-        painter.setPen(LINE)
+        painter.setPen(QColor(theme.LINE))
         for column in range(self._days):
             x = gutter + column * column_width
             painter.drawLine(QPointF(x, 0), QPointF(x, self.height()))
@@ -437,7 +431,7 @@ class HoursView(_DayColumns):
         if self._drag_from and self._drag_from[1] != self._drag_to:
             column, minutes = self._drag_from
             first, last = sorted((minutes, self._drag_to))
-            painter.setPen(TODAY)
+            painter.setPen(QColor(theme.ACCENT))
             painter.setBrush(QColor(26, 115, 232, 60))
             painter.drawRoundedRect(
                 QRectF(gutter + column * column_width + 2, self.y_of(first), column_width - 4,

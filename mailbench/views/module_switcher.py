@@ -1,34 +1,35 @@
 """Module switcher panel for navigating between Mail, Contacts, Calendar, etc."""
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QToolButton, QButtonGroup, QFrame, QSizePolicy
 )
-from PySide6.QtGui import QColor, QIcon, QPainter
+from PySide6.QtGui import QColor, QPainter
 
-from mailbench.icons import get_module_icon
+from mailbench.icons import set_icon
 
 
 class ModuleButton(QToolButton):
     """A styled button for the module switcher."""
 
-    def __init__(self, module_id: str, icon: QIcon, tooltip: str, parent=None):
+    def __init__(self, module_id: str, tooltip: str, parent=None):
         super().__init__(parent)
         self.module_id = module_id
-        self.setIcon(icon)
+        set_icon(self, f"module_{module_id}")
         self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
         self.setCheckable(True)
         self.setAutoRaise(True)
-        self.setIconSize(self.sizeHint())
+        self.setIconSize(QSize(22, 22))
         self.setFixedSize(40, 40)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._name = tooltip
         self._badge = ""
 
     def set_badge(self, count: int):
-        """Show a number of new items on the icon, or nothing for 0."""
+        """Show a number of unread items on the icon, or nothing for 0."""
         self._badge = "99+" if count > 99 else str(count) if count else ""
-        self.setToolTip(f"{self._name} ({count} new)" if count else self._name)
+        self.setToolTip(f"{self._name} ({count} unread)" if count else self._name)
         self.update()
 
     def paintEvent(self, event):
@@ -83,8 +84,7 @@ class ModuleSwitcher(QWidget):
 
         self._buttons = {}
         for module_id, tooltip, enabled in modules:
-            icon = get_module_icon(module_id)
-            btn = ModuleButton(module_id, icon, tooltip, self)
+            btn = ModuleButton(module_id, tooltip, self)
             btn.setEnabled(enabled)
             if not enabled:
                 btn.setToolTip(f"{tooltip} (Coming Soon)")
@@ -99,27 +99,7 @@ class ModuleSwitcher(QWidget):
         # Set initial selection
         self._buttons['mail'].setChecked(True)
 
-        # Style the panel
-        self.setStyleSheet("""
-            ModuleSwitcher {
-                background-color: #f0f0f0;
-                border-right: 1px solid #d0d0d0;
-            }
-            ModuleButton {
-                border: none;
-                border-radius: 6px;
-                padding: 6px;
-            }
-            ModuleButton:hover {
-                background-color: #e0e0e0;
-            }
-            ModuleButton:checked {
-                background-color: #d0d0d0;
-            }
-            ModuleButton:disabled {
-                opacity: 0.4;
-            }
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
 
     def _on_button_clicked(self, module_id: str):
         if module_id != self._current_module:
@@ -137,7 +117,7 @@ class ModuleSwitcher(QWidget):
             self._current_module = module_id
 
     def set_badge(self, module_id: str, count: int):
-        """Show a number of new items on a module's icon, or nothing for 0."""
+        """Show a number of unread items on a module's icon, or nothing for 0."""
         self._buttons[module_id].set_badge(count)
 
     def set_module_enabled(self, module_id: str, enabled: bool):

@@ -166,7 +166,7 @@ class TaskTests(ItemsTestCase):
             raw_task("finished", status="tsCompleted", done=100, end=format_datetime(TODAY)))
         self.assertEqual(self.rows(), ["late", "later", "urgent", "someday"])
         self.assertEqual(self.status(), "4 of 5 tasks")
-        self.assertFalse(self.window._toolbar.isVisible())
+        self.assertFalse(any(shortcut.isEnabled() for shortcut in self.window._mail_shortcuts))
         late = self.view._tree.topLevelItem(0)
         self.assertEqual((late.text(1), late.text(4)), ("Yesterday", "Ann – Tasks"))
         self.assertFalse(late.flags() & Qt.ItemFlag.ItemIsUserCheckable)

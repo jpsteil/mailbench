@@ -3,9 +3,11 @@
 import json
 from typing import Optional, List
 
-from PySide6.QtCore import Qt, QAbstractListModel, QModelIndex, QSize
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QRectF, QSize, Qt
 from PySide6.QtWidgets import QStyledItemDelegate, QStyle
-from PySide6.QtGui import QPainter, QColor, QFont, QPen, QFontMetrics
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
+
+from mailbench import theme
 
 
 class ContactListModel(QAbstractListModel):
@@ -131,23 +133,22 @@ class ContactListModel(QAbstractListModel):
 class ContactDelegate(QStyledItemDelegate):
     """Custom delegate for rendering contact list items."""
 
+    AVATAR = 36
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._row_height = 56
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(option.rect.width(), self._row_height)
+        lines = QFontMetrics(option.font).height() + QFontMetrics(theme.scaled_font(option.font, -1)).height()
+        return QSize(100, max(self.AVATAR, lines + 3) + 18)
 
     def paint(self, painter: QPainter, option, index: QModelIndex):
         painter.save()
 
-        # Background
-        if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(option.rect, QColor("#d0e8ff"))
-        elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(option.rect, QColor("#f0f0f0"))
-        else:
-            painter.fillRect(option.rect, Qt.GlobalColor.white)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        theme.draw_row(painter, QRectF(option.rect).adjusted(6, 1, -6, -1),
+                       bool(option.state & QStyle.StateFlag.State_Selected),
+                       bool(option.state & QStyle.StateFlag.State_MouseOver))
 
         # Get contact data
         contact = index.data(Qt.ItemDataRole.UserRole)
@@ -193,60 +194,24 @@ class ContactDelegate(QStyledItemDelegate):
 
         company = contact.get("company", "") or ""
 
-        # Layout
-        x = option.rect.x() + 12
-        y = option.rect.y()
-        w = option.rect.width() - 24
-        h = option.rect.height()
+        area = option.rect.adjusted(16, 0, -16, 0)
+        avatar = QRectF(area.left(), area.top() + (area.height() - self.AVATAR) / 2, self.AVATAR, self.AVATAR)
+        theme.draw_avatar(painter, avatar, name or primary_email, primary_email)
 
-        # Avatar placeholder (circle with initials)
-        avatar_size = 36
-        avatar_x = x
-        avatar_y = y + (h - avatar_size) // 2
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#4a90d9"))
-        painter.drawEllipse(avatar_x, avatar_y, avatar_size, avatar_size)
-
-        # Initials
-        initials = ""
-        if name:
-            parts = name.split()
-            if len(parts) >= 2:
-                initials = parts[0][0].upper() + parts[-1][0].upper()
-            elif parts:
-                initials = parts[0][0].upper()
-        painter.setPen(Qt.GlobalColor.white)
-        painter.setFont(QFont("sans-serif", 12, QFont.Weight.Bold))
-        painter.drawText(avatar_x, avatar_y, avatar_size, avatar_size,
-                        Qt.AlignmentFlag.AlignCenter, initials)
-
-        # Text area
-        text_x = avatar_x + avatar_size + 12
-        text_w = w - avatar_size - 12
-
-        # Name (bold)
-        painter.setPen(Qt.GlobalColor.black)
-        name_font = QFont("sans-serif", 11)
-        name_font.setBold(True)
-        painter.setFont(name_font)
-        name_rect = painter.fontMetrics().boundingRect(name)
-        painter.drawText(text_x, y + 14, text_w, name_rect.height(),
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                        name if name else "(No Name)")
-
-        # Email, phone, or company (gray, below name)
-        painter.setPen(QColor("#666666"))
-        detail_font = QFont("sans-serif", 9)
-        painter.setFont(detail_font)
-        detail_text = primary_email or primary_phone or company
-        if detail_text:
-            painter.drawText(text_x, y + 32, text_w, 18,
-                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                            detail_text)
-
-        # Bottom border
-        painter.setPen(QPen(QColor("#e0e0e0")))
-        painter.drawLine(option.rect.left(), option.rect.bottom(),
-                        option.rect.right(), option.rect.bottom())
+        # Name, with the email, phone, or company below
+        name_font = theme.scaled_font(option.font, bold=True)
+        detail_font = theme.scaled_font(option.font, -1)
+        heights = [QFontMetrics(name_font).height(), QFontMetrics(detail_font).height()]
+        detail = primary_email or primary_phone or company
+        left = area.left() + self.AVATAR + 10
+        top = area.top() + (area.height() - sum(heights) - 3) // 2
+        for text, font, height, color in ((name or "(No Name)", name_font, heights[0], theme.TEXT),
+                                          (detail, detail_font, heights[1], theme.MUTED)):
+            line = QRect(left, top, area.right() - left, height)
+            painter.setFont(font)
+            painter.setPen(QColor(color))
+            painter.drawText(line, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, line.width()))
+            top += height + 3
 
         painter.restore()

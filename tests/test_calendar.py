@@ -239,10 +239,9 @@ class CalendarTests(WindowTestCase):
         with mock.patch.object(self.window.sync_manager, "delete_message") as delete:
             QTest.keyClick(self.window, Qt.Key.Key_Delete)
             delete.assert_not_called()
-        self.assertFalse(self.window._toolbar.isVisible())
         self.window._new_message()
         self.assertEqual(self.window._current_module, "mail")
-        self.assertTrue(self.window._toolbar.isVisible())
+        self.assertTrue(all(shortcut.isEnabled() for shortcut in self.window._mail_shortcuts))
 
     def test_create_by_dragging_over_hours(self):
         self.open_calendar("day")

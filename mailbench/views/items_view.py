@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 )
 
+from mailbench import theme
+
 
 class ItemDialog(QDialog):
     """Form for one item. Stays open until the caller reports that saving worked."""
@@ -75,7 +77,7 @@ class ItemDialog(QDialog):
         if can_delete:
             add("Delete", lambda: self.deleteRequested.emit())
         self._status_label = QLabel()
-        self._status_label.setStyleSheet("color: gray;")
+        theme.set_role(self._status_label, "muted")
         row.addWidget(self._status_label, 1)
         close_button = QPushButton("Cancel" if self._can_edit else "Close")
         close_button.setAutoDefault(False)
@@ -137,15 +139,18 @@ class ItemsView(QWidget):
         self._dialog: Optional[ItemDialog] = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(5, 5, 5, 5)
-        side = QWidget()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        side = theme.make_panel(QWidget(), "sidePanel")
         side.setFixedWidth(250)
         side_layout = QVBoxLayout(side)
-        side_layout.setContentsMargins(0, 0, 5, 0)
-        self._new_btn = QPushButton(f"+ New {self.NOUN.capitalize()}")
+        side_layout.setContentsMargins(10, 10, 10, 10)
+        self._new_btn = theme.make_primary(QPushButton(f"+ New {self.NOUN.capitalize()}"))
         self._new_btn.clicked.connect(self.new_item)
         side_layout.addWidget(self._new_btn)
-        side_layout.addWidget(QLabel(self.FOLDERS_LABEL))
+        folders_label = QLabel(self.FOLDERS_LABEL)
+        folders_label.setObjectName("sectionLabel")
+        side_layout.addWidget(folders_label)
         self._folder_list = QListWidget()
         self._folder_list.setFrameShape(QListWidget.Shape.NoFrame)
         self._folder_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -157,8 +162,10 @@ class ItemsView(QWidget):
         self._new_folder_btn.clicked.connect(self.new_folder)
         side_layout.addWidget(self._new_folder_btn)
         layout.addWidget(side)
-        main_layout = QVBoxLayout()
-        layout.addLayout(main_layout, 1)
+        main = theme.make_panel(QWidget(), "contentPanel")
+        main_layout = QVBoxLayout(main)
+        main_layout.setContentsMargins(14, 10, 14, 6)
+        layout.addWidget(main, 1)
         self._create_main(main_layout)
 
         # The server can report many changes at once
@@ -178,6 +185,10 @@ class ItemsView(QWidget):
     def _show_items(self):
         """Show self._items, and report how many there are."""
         raise NotImplementedError
+
+    def update_colors(self):
+        """Show the items in the current colors."""
+        self._show_items()
 
     def _selected_item(self):
         raise NotImplementedError

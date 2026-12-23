@@ -4,14 +4,16 @@ from datetime import date, datetime, time, timedelta
 from typing import Optional
 
 from PySide6.QtCore import QDate, QLocale, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPixmap, QTextCharFormat
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCalendarWidget, QHBoxLayout, QHeaderView, QLabel, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget
+    QToolButton, QVBoxLayout, QWidget
 )
 
+from mailbench import theme
 from mailbench.calendar_data import DAY, SCOPE_ALL, CalendarEvent, format_time
+from mailbench.icons import set_icon
 from mailbench.views.calendar_grids import MonthView, TimeGridView
 from mailbench.views.event_dialog import EventDialog, ask_scope
 
@@ -68,13 +70,14 @@ class CalendarView(QWidget):
 
     def _setup_ui(self):
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        side = QWidget()
-        side.setFixedWidth(250)
+        side = theme.make_panel(QWidget(), "sidePanel")
+        side.setFixedWidth(260)
         side_layout = QVBoxLayout(side)
-        side_layout.setContentsMargins(0, 0, 5, 0)
-        self._new_btn = QPushButton("+ New Event")
+        side_layout.setContentsMargins(10, 10, 10, 10)
+        self._new_btn = theme.make_primary(QPushButton("+ New Event"))
         self._new_btn.clicked.connect(self.new_event)
         side_layout.addWidget(self._new_btn)
 
@@ -83,9 +86,15 @@ class CalendarView(QWidget):
         self._mini.setHorizontalHeaderFormat(QCalendarWidget.HorizontalHeaderFormat.SingleLetterDayNames)
         self._mini.setFirstDayOfWeek(QLocale().firstDayOfWeek())
         self._mini.clicked.connect(lambda day: self.go_to(day.toPython()))
+        for name in ("previous", "next"):
+            button = self._mini.findChild(QToolButton, f"qt_calendar_{name[:4]}month")
+            if button:
+                set_icon(button, name, "TEXT")
         side_layout.addWidget(self._mini)
 
-        side_layout.addWidget(QLabel("Calendars"))
+        calendars_label = QLabel("Calendars")
+        calendars_label.setObjectName("sectionLabel")
+        side_layout.addWidget(calendars_label)
         self._calendar_list = QListWidget()
         self._calendar_list.setFrameShape(QListWidget.Shape.NoFrame)
         self._calendar_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -93,8 +102,10 @@ class CalendarView(QWidget):
         side_layout.addWidget(self._calendar_list, 1)
         layout.addWidget(side)
 
-        main_layout = QVBoxLayout()
-        layout.addLayout(main_layout, 1)
+        main = theme.make_panel(QWidget(), "contentPanel")
+        main_layout = QVBoxLayout(main)
+        main_layout.setContentsMargins(14, 10, 14, 6)
+        layout.addWidget(main, 1)
         bar = QHBoxLayout()
         main_layout.addLayout(bar)
         for text, tooltip, handler in (("Today", "Go to today", lambda: self.go_to(date.today())),
@@ -103,11 +114,11 @@ class CalendarView(QWidget):
             button = QPushButton(text)
             button.setToolTip(tooltip)
             if len(text) == 1:
-                button.setFixedWidth(32)
+                theme.make_compact(button).setFixedWidth(32)
             button.clicked.connect(handler)
             bar.addWidget(button)
         self._title = QLabel()
-        self._title.setStyleSheet("font-size: 15pt; padding-left: 8px;")
+        self._title.setStyleSheet("font-size: 15pt; font-weight: 600; padding-left: 8px;")
         bar.addWidget(self._title, 1)
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.reload_calendars)
@@ -143,6 +154,14 @@ class CalendarView(QWidget):
             canvas.dayOpened.connect(self._open_day)
             canvas.deleteRequested.connect(self.delete_selected)
             canvas.menuRequested.connect(self._show_menu)
+
+    def update_colors(self):
+        """Use the current colors where the style sheet can't."""
+        weekend = QTextCharFormat()
+        weekend.setForeground(QColor(theme.DANGER))
+        for day in Qt.DayOfWeek:
+            if day not in QLocale().weekdays():
+                self._mini.setWeekdayTextFormat(day, weekend)
 
     def set_address_book(self, address_book: list[dict]):
         """Set the addresses suggested for guests."""

@@ -14,14 +14,19 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
 from PySide6.QtGui import (
-    QFont, QTextCharFormat, QAction, QKeySequence, QTextCursor,
+    QFont, QTextCharFormat, QAction, QKeySequence, QShortcut, QTextCursor,
     QTextBlockFormat
 )
 
 from mailbench.addresses import (
     format_address, is_valid_address, parse_email_address, separator_positions, split_addresses
 )
+from shiboken6 import isValid
+
+from mailbench import theme
 from mailbench.html_safety import sanitize_html
+from mailbench.icons import set_icon
+from mailbench.views.widgets import AttachmentArea, create_attachment_card, update_web_view
 
 # Check for WebEngine availability
 HAS_WEBENGINE = False
@@ -167,9 +172,7 @@ p {{ margin: 0; padding: 0; }}
                 document.addEventListener("keydown", (e) => {
                     if (e.key === "Tab") {
                         e.preventDefault();
-                        if (e.shiftKey) {
-                            document.execCommand("outdent", false, null);
-                        } else {
+                        if (!e.shiftKey) {  // Shift+Tab leaves the editor, see _setup_shortcuts
                             document.execCommand("insertText", false, "\\t");
                         }
                     }
@@ -512,7 +515,6 @@ class ComposeWidget(QWidget):
         self._zoom = zoom / 100.0  # Convert percentage to factor
         self._default_attach_dir = default_attach_dir or ""
 
-        self._is_dark = False  # Always light mode
         self._sending = False
         self._sent = False
         self._closing = False  # Sent, or the user agreed to discard
@@ -529,6 +531,7 @@ class ComposeWidget(QWidget):
             self._setup_reply(reply_to)
         elif forward:
             self._setup_forward(forward)
+            self._add_received_files(forward.get('attachments') or [])
         else:
             # New message - insert signature
             self._setup_new_message()
@@ -540,18 +543,19 @@ class ComposeWidget(QWidget):
 
     def _create_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(5, 5, 5, 5)
-        layout.setSpacing(5)
+        theme.make_panel(self, "contentPanel")
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(8)
 
         # Title bar with action buttons
         title_bar = QHBoxLayout()
 
         self._title_label = QLabel("New Message")
-        self._title_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self._title_label.setStyleSheet("font-weight: 600; font-size: 15pt;")
         title_bar.addWidget(self._title_label)
         title_bar.addStretch()
 
-        self._send_btn = QPushButton("Send")
+        self._send_btn = theme.make_primary(QPushButton("Send"))
         self._send_btn.clicked.connect(self._send)
         title_bar.addWidget(self._send_btn)
 
@@ -564,12 +568,6 @@ class ComposeWidget(QWidget):
         title_bar.addWidget(discard_btn)
 
         layout.addLayout(title_bar)
-
-        # Separator
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFixedHeight(2)
-        layout.addWidget(sep)
 
         # Header fields
         header = QGridLayout()
@@ -608,12 +606,8 @@ class ComposeWidget(QWidget):
         layout.addLayout(header)
 
         # Attachments area (hidden when empty)
-        self._attachments_widget = QWidget()
-        self._attachments_layout = QVBoxLayout(self._attachments_widget)
-        self._attachments_layout.setContentsMargins(0, 5, 0, 5)
-        self._attachments_layout.setSpacing(5)
-        self._attachments_widget.hide()
-        layout.addWidget(self._attachments_widget)
+        self._attachments_area = AttachmentArea()
+        layout.addWidget(self._attachments_area)
 
         # Formatting toolbar
         format_bar = QHBoxLayout()
@@ -622,7 +616,7 @@ class ComposeWidget(QWidget):
         # Text style buttons
         self.bold_btn = QPushButton("B")
         self.bold_btn.setCheckable(True)
-        self.bold_btn.setFixedWidth(28)
+        theme.make_compact(self.bold_btn).setFixedWidth(30)
         self.bold_btn.setFont(QFont("", -1, QFont.Weight.Bold))
         self.bold_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.bold_btn.setToolTip("Bold (Ctrl+B)")
@@ -631,7 +625,7 @@ class ComposeWidget(QWidget):
 
         self.italic_btn = QPushButton("I")
         self.italic_btn.setCheckable(True)
-        self.italic_btn.setFixedWidth(28)
+        theme.make_compact(self.italic_btn).setFixedWidth(30)
         font = self.italic_btn.font()
         font.setItalic(True)
         self.italic_btn.setFont(font)
@@ -642,7 +636,7 @@ class ComposeWidget(QWidget):
 
         self.underline_btn = QPushButton("U")
         self.underline_btn.setCheckable(True)
-        self.underline_btn.setFixedWidth(28)
+        theme.make_compact(self.underline_btn).setFixedWidth(30)
         font = self.underline_btn.font()
         font.setUnderline(True)
         self.underline_btn.setFont(font)
@@ -653,7 +647,7 @@ class ComposeWidget(QWidget):
 
         self.strike_btn = QPushButton("S")
         self.strike_btn.setCheckable(True)
-        self.strike_btn.setFixedWidth(28)
+        theme.make_compact(self.strike_btn).setFixedWidth(30)
         font = self.strike_btn.font()
         font.setStrikeOut(True)
         self.strike_btn.setFont(font)
@@ -669,7 +663,7 @@ class ComposeWidget(QWidget):
         self.size_combo = QComboBox()
         self.size_combo.addItems(["10", "12", "14", "16", "18", "20", "24", "28"])
         self.size_combo.setCurrentText("12")
-        self.size_combo.setFixedWidth(50)
+        self.size_combo.setFixedWidth(64)
         self.size_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.size_combo.setToolTip("Font Size")
         self.size_combo.currentTextChanged.connect(self._change_font_size)
@@ -677,18 +671,19 @@ class ComposeWidget(QWidget):
 
         # Text and highlight color
         self._text_color_btn = QPushButton("A")
-        self._text_color_btn.setFixedWidth(28)
+        theme.make_compact(self._text_color_btn).setFixedWidth(30)
         self._text_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._text_color_btn.setToolTip("Text Color")
-        self._text_color_btn.setStyleSheet("QPushButton { color: #c00; font-weight: bold; }")
+        self._text_color_btn.setStyleSheet("font-weight: bold;")
+        theme.set_role(self._text_color_btn, "danger")
         self._text_color_btn.clicked.connect(self._pick_text_color)
         format_bar.addWidget(self._text_color_btn)
 
         self._highlight_btn = QPushButton("H")
-        self._highlight_btn.setFixedWidth(28)
+        theme.make_compact(self._highlight_btn).setFixedWidth(30)
         self._highlight_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._highlight_btn.setToolTip("Highlight Color")
-        self._highlight_btn.setStyleSheet("QPushButton { background-color: #ff0; }")
+        self._highlight_btn.setStyleSheet("QPushButton { background-color: #fdec8b; color: #202124; }")
         self._highlight_btn.clicked.connect(self._pick_highlight_color)
         format_bar.addWidget(self._highlight_btn)
 
@@ -696,30 +691,34 @@ class ComposeWidget(QWidget):
         format_bar.addSpacing(8)
 
         # Lists
-        bullet_btn = QPushButton("•")
-        bullet_btn.setFixedWidth(28)
+        bullet_btn = QPushButton()
+        set_icon(bullet_btn, "bullets")
+        theme.make_compact(bullet_btn).setFixedWidth(30)
         bullet_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         bullet_btn.setToolTip("Bullet List")
         bullet_btn.clicked.connect(self._insert_bullet)
         format_bar.addWidget(bullet_btn)
 
-        numbered_btn = QPushButton("1.")
-        numbered_btn.setFixedWidth(28)
+        numbered_btn = QPushButton()
+        set_icon(numbered_btn, "numbers")
+        theme.make_compact(numbered_btn).setFixedWidth(30)
         numbered_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         numbered_btn.setToolTip("Numbered List")
         numbered_btn.clicked.connect(self._insert_numbered_list)
         format_bar.addWidget(numbered_btn)
 
         # Indent/Outdent
-        outdent_btn = QPushButton("<")
-        outdent_btn.setFixedWidth(28)
+        outdent_btn = QPushButton()
+        set_icon(outdent_btn, "outdent")
+        theme.make_compact(outdent_btn).setFixedWidth(30)
         outdent_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        outdent_btn.setToolTip("Decrease Indent (Shift+Tab)")
+        outdent_btn.setToolTip("Decrease Indent")
         outdent_btn.clicked.connect(self._outdent)
         format_bar.addWidget(outdent_btn)
 
-        indent_btn = QPushButton(">")
-        indent_btn.setFixedWidth(28)
+        indent_btn = QPushButton()
+        set_icon(indent_btn, "indent")
+        theme.make_compact(indent_btn).setFixedWidth(30)
         indent_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         indent_btn.setToolTip("Increase Indent (Tab)")
         indent_btn.clicked.connect(self._indent)
@@ -729,22 +728,25 @@ class ComposeWidget(QWidget):
         format_bar.addSpacing(8)
 
         # Alignment
-        align_left_btn = QPushButton("L")
-        align_left_btn.setFixedWidth(28)
+        align_left_btn = QPushButton()
+        set_icon(align_left_btn, "align_left")
+        theme.make_compact(align_left_btn).setFixedWidth(30)
         align_left_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         align_left_btn.setToolTip("Align Left")
         align_left_btn.clicked.connect(self._align_left)
         format_bar.addWidget(align_left_btn)
 
-        align_center_btn = QPushButton("C")
-        align_center_btn.setFixedWidth(28)
+        align_center_btn = QPushButton()
+        set_icon(align_center_btn, "align_center")
+        theme.make_compact(align_center_btn).setFixedWidth(30)
         align_center_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         align_center_btn.setToolTip("Align Center")
         align_center_btn.clicked.connect(self._align_center)
         format_bar.addWidget(align_center_btn)
 
-        align_right_btn = QPushButton("R")
-        align_right_btn.setFixedWidth(28)
+        align_right_btn = QPushButton()
+        set_icon(align_right_btn, "align_right")
+        theme.make_compact(align_right_btn).setFixedWidth(30)
         align_right_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         align_right_btn.setToolTip("Align Right")
         align_right_btn.clicked.connect(self._align_right)
@@ -754,19 +756,25 @@ class ComposeWidget(QWidget):
         format_bar.addSpacing(8)
 
         # Link and horizontal rule
-        link_btn = QPushButton("Link")
+        link_btn = QPushButton()
+        set_icon(link_btn, "link")
+        theme.make_compact(link_btn).setFixedWidth(30)
         link_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         link_btn.setToolTip("Insert Link")
         link_btn.clicked.connect(self._insert_link)
         format_bar.addWidget(link_btn)
 
         hr_btn = QPushButton("—")
-        hr_btn.setFixedWidth(28)
+        theme.make_compact(hr_btn).setFixedWidth(30)
         hr_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         hr_btn.setToolTip("Horizontal Line")
         hr_btn.clicked.connect(self._insert_hr)
         format_bar.addWidget(hr_btn)
 
+        for i in range(format_bar.count()):
+            button = format_bar.itemAt(i).widget()
+            if button:
+                button.setAccessibleName(button.toolTip())
         format_bar.addStretch()
         layout.addLayout(format_bar)
 
@@ -777,6 +785,7 @@ class ComposeWidget(QWidget):
                 font_size=self._font_size, allow_remote_images=self._allow_remote_images
             )
             self.body_edit.setZoomFactor(self._zoom)  # Zoom is display-only
+            update_web_view(self.body_edit)
             self._use_webengine = True
         else:
             self.body_edit = RichTextEdit()
@@ -844,6 +853,10 @@ class ComposeWidget(QWidget):
         esc_shortcut.triggered.connect(self._discard)
         self.addAction(esc_shortcut)
 
+        # Straight to the subject, past the attachments. Only in the body, as it works by itself elsewhere.
+        back = QShortcut(QKeySequence("Shift+Tab"), self.body_edit)
+        back.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        back.activated.connect(lambda: self.subject_edit.setFocus(Qt.FocusReason.BacktabFocusReason))
 
     def _toggle_bold(self):
         """Toggle bold formatting."""
@@ -1045,6 +1058,30 @@ class ComposeWidget(QWidget):
 
         self._update_attachments_display()
 
+    def _add_received_files(self, files: list):
+        """Attach the files of a forwarded email. They have no content until they are downloaded."""
+        added = [{'name': f.get('name') or 'attachment', 'url': f.get('url', ''), 'size': f.get('size', 0),
+                  'content': None} for f in files]
+        self._attachments = self._attachments + added
+        self._download_files(added)
+
+    def _download_files(self, files: list):
+        """Download received files that are in the list of attachments."""
+        if not files:
+            return
+        for att in files:
+            att['error'] = None
+
+        def on_file(index, content, error):
+            files[index].update(content=content, error=error)
+
+        def on_done():
+            if isValid(self):
+                self._update_attachments_display()
+
+        self._update_attachments_display()
+        self.sync_manager.fetch_attachments(self.account_id, files, on_file, on_done, lambda: not isValid(self))
+
     def _format_file_size(self, size_bytes: int) -> str:
         """Format file size in human-readable form."""
         if size_bytes < 1024:
@@ -1054,39 +1091,6 @@ class ComposeWidget(QWidget):
         else:
             return f"{size_bytes / (1024 * 1024):.1f} MB"
 
-    def _get_file_icon(self, filename: str) -> str:
-        """Get an icon character based on file extension."""
-        ext = os.path.splitext(filename.lower())[1]
-        if ext in {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.svg'}:
-            return "🖼"
-        elif ext in {'.pdf'}:
-            return "📄"
-        elif ext in {'.doc', '.docx', '.odt', '.rtf'}:
-            return "📝"
-        elif ext in {'.xls', '.xlsx', '.ods', '.csv'}:
-            return "📊"
-        elif ext in {'.ppt', '.pptx', '.odp'}:
-            return "📽"
-        elif ext in {'.zip', '.rar', '.7z', '.tar', '.gz'}:
-            return "📦"
-        elif ext in {'.mp3', '.wav', '.ogg', '.flac', '.m4a'}:
-            return "🎵"
-        elif ext in {'.mp4', '.avi', '.mkv', '.mov', '.webm'}:
-            return "🎬"
-        elif ext in {'.txt', '.log'}:
-            return "📃"
-        elif ext in {'.exe', '.msi', '.bat', '.cmd'}:
-            return "⚙"
-        else:
-            return "📎"
-
-    def _clear_attachments_layout(self):
-        """Clear all widgets from attachments layout."""
-        while self._attachments_layout.count():
-            child = self._attachments_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-
     def _remove_attachment(self, index: int):
         """Remove an attachment by index."""
         if 0 <= index < len(self._attachments):
@@ -1095,135 +1099,22 @@ class ComposeWidget(QWidget):
 
     def _update_attachments_display(self):
         """Update attachments display with cards."""
-        self._clear_attachments_layout()
-
-        if not self._attachments:
-            self._attachments_widget.hide()
-            return
-
-        self._attachments_widget.show()
-
-        # Header: "X Attachment(s)"
-        count = len(self._attachments)
-        header = QLabel(f"{count} Attachment{'s' if count > 1 else ''}")
-        header_color = "#999" if self._is_dark else "#666"
-        header.setStyleSheet(f"font-weight: bold; color: {header_color};")
-        self._attachments_layout.addWidget(header)
-
-        # Attachment cards in a horizontal flow
-        cards_widget = QWidget()
-        cards_layout = QHBoxLayout(cards_widget)
-        cards_layout.setContentsMargins(0, 0, 0, 0)
-        cards_layout.setSpacing(10)
-
-        for i, att in enumerate(self._attachments):
-            card = self._create_attachment_card(i, att)
-            cards_layout.addWidget(card)
-
-        cards_layout.addStretch()
-        self._attachments_layout.addWidget(cards_widget)
+        self._attachments_area.set_cards(
+            [self._create_attachment_card(i, att) for i, att in enumerate(self._attachments)], keep_position=True)
 
     def _create_attachment_card(self, index: int, attachment: dict) -> QWidget:
         """Create a card widget for an attachment."""
-        card = QFrame()
-        card.setFrameShape(QFrame.Shape.NoFrame)
-
-        if self._is_dark:
-            card.setStyleSheet("""
-                QFrame#attachCard {
-                    background-color: #3c3f41;
-                    border: 1px solid #555;
-                    border-radius: 4px;
-                }
-                QFrame#attachCard:hover {
-                    background-color: #4c5052;
-                    border: 1px solid #666;
-                }
-            """)
-        else:
-            card.setStyleSheet("""
-                QFrame#attachCard {
-                    background-color: #f5f5f5;
-                    border: 1px solid #ddd;
-                    border-radius: 4px;
-                }
-                QFrame#attachCard:hover {
-                    background-color: #e8e8e8;
-                    border: 1px solid #ccc;
-                }
-            """)
-        card.setObjectName("attachCard")
-
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(8)
-
-        # Icon
-        name = attachment.get('name', 'attachment')
-        icon_label = QLabel(self._get_file_icon(name))
-        icon_label.setStyleSheet("font-size: 24px; background: transparent; border: none;")
-        layout.addWidget(icon_label)
-
-        # Name and size
-        info_widget = QWidget()
-        info_widget.setStyleSheet("background: transparent; border: none;")
-        info_layout = QVBoxLayout(info_widget)
-        info_layout.setContentsMargins(0, 0, 0, 0)
-        info_layout.setSpacing(0)
-
-        # Truncate long names
-        display_name = name
-        if len(display_name) > 25:
-            display_name = display_name[:22] + "..."
-
-        name_label = QLabel(display_name)
-        name_label.setStyleSheet("font-weight: 500; background: transparent; border: none;")
-        name_label.setToolTip(name)
-        info_layout.addWidget(name_label)
-
-        # Size
         content = attachment.get('content', b'')
+        remove = ("Remove", lambda: self._remove_attachment(index))
+        if content is None:
+            if attachment['error']:
+                return create_attachment_card(attachment['name'], "Download failed",
+                                              [("Try Again", lambda: self._download_files([attachment])), remove])
+            return create_attachment_card(
+                attachment['name'], f"{self._format_file_size(attachment['size'])}, downloading...", [remove])
         size = len(content) if isinstance(content, bytes) else len(content.encode('utf-8') if content else b'')
-        size_label = QLabel(self._format_file_size(size))
-        size_color = "#777" if self._is_dark else "#888"
-        size_label.setStyleSheet(f"color: {size_color}; font-size: 11px; background: transparent; border: none;")
-        info_layout.addWidget(size_label)
-
-        layout.addWidget(info_widget)
-
-        # Menu button with dropdown
-        menu_btn = QToolButton()
-        menu_btn.setText("▼")
-        menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu_btn.setFixedSize(24, 24)
-
-        btn_style = f"""
-            QToolButton {{
-                background: transparent;
-                border: none;
-                font-size: 10px;
-                color: {'#888' if self._is_dark else '#666'};
-            }}
-            QToolButton:hover {{
-                background-color: {'#4c5052' if self._is_dark else '#ddd'};
-                border-radius: 4px;
-            }}
-            QToolButton::menu-indicator {{
-                image: none;
-            }}
-        """
-        menu_btn.setStyleSheet(btn_style)
-
-        menu = QMenu(menu_btn)
-
-        # For compose window, only delete makes sense
-        delete_action = menu.addAction("🗑 Remove")
-        delete_action.triggered.connect(lambda checked, idx=index: self._remove_attachment(idx))
-
-        menu_btn.setMenu(menu)
-        layout.addWidget(menu_btn)
-
-        return card
+        return create_attachment_card(attachment.get('name', 'attachment'), self._format_file_size(size),
+                                      [remove])
 
     def _html_to_plain_text(self, html_body):
         """Convert HTML to plain text, properly stripping style/script blocks."""
@@ -1573,6 +1464,15 @@ class ComposeWidget(QWidget):
         from_idx = self.from_combo.currentIndex()
         if from_idx < 0 or from_idx >= len(self._accounts):
             QMessageBox.warning(self, "Error", "Please select a From account")
+            return
+
+        # Never leave out a file without saying so
+        missing = [att for att in self._attachments if att.get('content', b'') is None]
+        if missing:
+            failed = [f"{att['name']}: {att['error']}" for att in missing if att['error']]
+            QMessageBox.warning(self, "Attachments", "These files could not be downloaded. Try again or remove them "
+                                "with the menu on each one:\n\n" + "\n".join(failed) if failed else
+                                "The attachments are still being downloaded, try again in a moment.")
             return
 
         # Set before reading the body, as that keeps processing clicks while waiting

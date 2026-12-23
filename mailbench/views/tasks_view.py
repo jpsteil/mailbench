@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget
 )
 
+from mailbench import theme
 from mailbench.calendar_data import format_time
 from mailbench.folder_items import COMPLETED, Task
 from mailbench.views.items_view import ItemDialog, ItemsView
@@ -116,7 +117,7 @@ class TaskDialog(ItemDialog):
 
         self._info_label = QLabel()
         self._info_label.setTextFormat(Qt.TextFormat.PlainText)
-        self._info_label.setStyleSheet("color: gray;")
+        theme.set_role(self._info_label, "muted")
         self._info_label.hide()
         form.addRow("", self._info_label)
 
@@ -208,7 +209,6 @@ class TasksView(ItemsView):
         self._tree = QTreeWidget()
         self._tree.setHeaderLabels(["Task", "Due", "Priority", "Status", "List"])
         self._tree.setRootIsDecorated(False)
-        self._tree.setAlternatingRowColors(True)
         self._tree.header().setStretchLastSection(False)
         self._tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self._tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -256,11 +256,11 @@ class TasksView(ItemsView):
                 font.setStrikeOut(True)
                 row.setFont(0, font)
                 for column in range(5):
-                    row.setForeground(column, QColor("gray"))
+                    row.setForeground(column, QColor(theme.MUTED))
             elif task.is_overdue:
-                row.setForeground(1, QColor("#c5221f"))
+                row.setForeground(1, QColor(theme.DANGER))
             if task.priority == "High" and not task.is_completed:
-                row.setForeground(2, QColor("#c5221f"))
+                row.setForeground(2, QColor(theme.DANGER))
             self._tree.addTopLevelItem(row)
             if selected and task.id == selected.id:
                 self._tree.setCurrentItem(row)

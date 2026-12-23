@@ -1,0 +1,520 @@
+"""Offline tests of the message list, the header above an email, and folded quotes."""
+
+from datetime import date, timedelta
+import threading
+from unittest import mock
+import unittest
+
+from tests.test_review_fixes import WindowTestCase, qapp, spin, tearDownModule, wait  # noqa: F401 (sets up Qt first)
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu
+
+from mailbench import app as app_module
+from mailbench import theme
+from mailbench.app import MessageListModel, day_heading, display_html
+from mailbench.kerio_client import SyncManager
+from mailbench.quoted_text import fold_quotes, text_to_html
+from mailbench.views.contact_detail import MultiValueEditor
+from mailbench.views.widgets import COUNT_ROLE
+
+TODAY = date.today()
+
+
+def raw_message(item_id, days_ago=0, **values):
+    day = TODAY - timedelta(days=days_ago)
+    return {"item_id": item_id, "sender_name": f"{item_id} Sender", "sender_email": f"{item_id}@x.com",
+            "subject": f"About {item_id}", "date_received": f"{day:%Y%m%d}T091500", **values}
+
+
+class QuoteTests(unittest.TestCase):
+    def assert_folds(self, source, visible, hidden, **kwargs):
+        result = fold_quotes(source, **kwargs)
+        before, _, rest = result.partition("<details")
+        self.assertTrue(rest, "Not folded: " + result)
+        inside, _, after = rest.partition("</details>")
+        self.assertIn(visible, before)
+        self.assertNotIn(hidden, before)
+        self.assertIn(hidden, inside)
+        self.assertNotIn(hidden, after)
+        # Nothing may get lost
+        plain = result.replace(result[len(before):result.index("</summary>") + 10], "").replace("</details>", "")
+        self.assertEqual(plain, source)
+
+    def test_folds_quotes_of_common_programs(self):
+        self.assert_folds('<div>Yes</div><div class="gmail_quote"><div>On Monday Ann wrote:</div>'
+                          '<blockquote class="gmail_quote">Old</blockquote></div>', "Yes", "Old")
+        self.assert_folds('<html><body>Yes<br><blockquote type="cite"><p>Old</blockquote></body></html>', "Yes", "Old")
+        # Outlook puts just the headers in the marked element, two levels deep
+        self.assert_folds(
+            "<html><head><title>x</title></head><body><!--[if mso]><table><tr><td>a<![endif]-->"
+            '<div class="WordSection1"><p>Yes</p><div><div style="border:none;border-top:solid #E1E1E1 1.0pt;'
+            'padding:3.0pt 0in 0in 0in"><p><b>From:</b> Ann</p></div></div><p>Old</p></div></body></html>', "Yes", "Old")
+        self.assert_folds('<div>Yes</div><div id="appendonsend"></div><hr><div id="divRplyFwdMsg">From: Ann</div>'
+                          "<div>Old</div>", "Yes", "Old")
+        # What Mailbench itself sends
+        self.assert_folds('<p>Yes</p><p>On Monday, Ann wrote:</p><table>\n<tr>\n<td style="background-color: #ccc; '
+                          'width: 3px;"></td>\n<td>Old</td>\n</tr>\n</table>', "Yes", "Old")
+
+    def test_leaves_other_emails_alone(self):
+        quote = '<blockquote type="cite">Old</blockquote>'
+        for source, subject in (
+            ("<p>Just text</p>", ""),
+            (quote, ""),  # Nothing above it
+            (f"<title>Hello</title>{quote}", ""),
+            (f"<p>Hi</p>{quote}<p>My answer</p>", ""),
+            (f"<p>Look</p>{quote}", "FW: News"),
+            ('<p>Look</p><div class="gmail_quote">---------- Forwarded message ---------<br>News</div>', ""),
+            ("<p>Unclosed <b><div></i></p></table>", ""),
+        ):
+            self.assertEqual(fold_quotes(source, subject), source)
+
+    def test_folds_text(self):
+        result = text_to_html("Yes <b>\n\nOn Monday, Ann wrote:\n> Old\n>\n> Older\n")
+        self.assertTrue(result.startswith("Yes &lt;b&gt;<br><br><details"), result)
+        self.assertIn("On Monday", result.partition("<details")[2])
+        for text in ("Yes\n> Old\nMy answer", "> Old", "No quotes"):
+            self.assertNotIn("<details", text_to_html(text))
+
+    def test_display_blocks_images_in_folded_quotes(self):
+        body = '<p>Yes</p><blockquote type="cite">Old<img src="https://x.com/a.png"></blockquote>'
+        shown, blocked = display_html(body, "", allow_images=False)
+        self.assertTrue(blocked)
+        self.assertNotIn("x.com", shown)
+        self.assertIn("<details", shown)
+        self.assertFalse(display_html(body, "", allow_images=True)[1])
+
+
+class HeaderTests(unittest.TestCase):
+    def test_initials(self):
+        self.assertEqual([theme.initials(name) for name in
+                          ("Ann Lee", "Lee, Ann", "ann@x.com", '"Ann" (Sales)', "", "🎉 Party")],
+                         ["AL", "AL", "A", "AS", "", "P"])
+
+    def test_day_headings(self):
+        today = date(2026, 3, 10)
+        days = [date(2026, 3, 11), today, date(2026, 3, 9), date(2026, 3, 4), date(2026, 3, 3), date(2025, 3, 3), None]
+        self.assertEqual([day_heading(day, today) for day in days],
+                         ["Today", "Today", "Yesterday", "Last 7 days", "March", "March 2025", ""])
+
+
+class MailViewTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.window.resize(1200, 700)
+        self.window.show()
+        self.model = self.window._message_model
+        self.list = self.window._message_list
+        self.model.add_messages([raw_message("A"), raw_message("B"), raw_message("C", 1), raw_message("D", 400)])
+        self.window._messages_by_id = {m: raw_message(m) for m in "ABCD"}
+        patcher = mock.patch.object(self.window.sync_manager, "fetch_message_body")
+        self.fetch = patcher.start()
+        self.addCleanup(patcher.stop)
+        spin(0.1)
+
+    def headings(self):
+        return [self.model.index(row).data(MessageListModel.HEADING_ROLE) for row in range(self.model.rowCount())]
+
+    def heights(self):
+        return [self.list.visualRect(self.model.index(row)).height() for row in range(self.model.rowCount())]
+
+    def test_headings_follow_changes(self):
+        old = date.today() - timedelta(days=400)
+        self.assertEqual(self.headings(), ["Today", "", "Yesterday", f"{old:%B %Y}"])
+        first, plain = self.heights()[:2]
+        self.assertGreater(first, plain)
+        self.model.sync_incrementally([raw_message(m, d) for m, d in (("N", 0), ("A", 0), ("B", 0), ("C", 1), ("D", 400))])
+        spin(0.05)
+        self.assertEqual(self.headings()[:3], ["Today", "", ""])
+        self.assertEqual(self.heights()[:3], [first, plain, plain])
+        self.model.set_filter("about c")
+        self.assertEqual(self.headings(), ["Yesterday"])
+
+    def test_heading_is_not_part_of_the_message(self):
+        rect = self.list.visualRect(self.model.index(2))
+        self.assertFalse(self.list.indexAt(rect.topLeft() + QPoint(30, 3)).isValid())
+        QTest.mouseClick(self.list.viewport(), Qt.MouseButton.LeftButton, pos=rect.topLeft() + QPoint(30, 3))
+        self.fetch.assert_not_called()
+        QTest.mouseClick(self.list.viewport(), Qt.MouseButton.LeftButton, pos=rect.bottomLeft() + QPoint(80, -20))
+        self.assertEqual(self.fetch.call_args.args[1], "C")
+
+    def test_flag_click(self):
+        with mock.patch.object(self.window.sync_manager, "set_flag") as set_flag:
+            for row in (0, 1):  # With and without a heading
+                delegate = self.window._message_delegate
+                index = self.model.index(row)
+                spot = delegate._flag_rect(delegate.message_rect(self.list.visualRect(index), index)).center()
+                QTest.mouseClick(self.list.viewport(), Qt.MouseButton.LeftButton, pos=spot)
+                self.assertEqual(set_flag.call_args.args[1:], ("AB"[row], True))
+            rect = self.list.visualRect(self.model.index(3))
+            QTest.mouseClick(self.list.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+            self.assertEqual(set_flag.call_count, 2)
+
+    def test_header_shows_the_message(self):
+        header = self.window._preview_header
+        self.assertTrue(header.isHidden())
+        self.assertFalse(self.window._delete_action.isEnabled())
+        self.window._on_message_clicked(self.model.index(0))
+        self.assertFalse(header.isHidden())
+        self.assertEqual((header.subject.text(), header.sender.text(), header.address.text()),
+                         ("About A", "A Sender", "A@x.com"))
+        self.assertIn("9:15 AM", header.date.text())
+        self.window._on_body_fetched("A", True, {"item_id": "A", "body": "Hi", "to": "me@x.com, b@x.com", "cc": ""})
+        self.assertFalse(header.recipients.isHidden())
+        self.assertEqual(header.recipients.label.text(), "To: me@x.com, b@x.com")
+        self.window._load_messages(self.window._current_account_id, "other")
+        self.assertTrue(header.isHidden())
+
+    def test_header_has_room_for_a_long_subject(self):
+        header = self.window._preview_header
+        self.model.add_messages([raw_message("L", 500, subject="A long subject " * 15)])
+        self.window._on_message_clicked(self.model.index(4))
+        self.window._on_body_fetched("L", True, {"item_id": "L", "body": "Hi", "to": "me@x.com, " * 9, "cc": "b@x.com"})
+        spin(0.1)
+        for label in (header.subject, header.recipients.label):
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+        self.assertGreaterEqual(header.recipients.height(), header.recipients.label.height())
+        self.assertGreater(self.window._preview_body.height(), 200)
+
+    def test_many_recipients_scroll(self):
+        header = self.window._preview_header
+        self.window._on_message_clicked(self.model.index(0))
+        self.window._on_body_fetched("A", True, {"item_id": "A", "body": "Hi", "cc": "",
+                                                 "to": ", ".join(f"person{i}@x.com" for i in range(300))})
+        spin(0.1)
+        self.assertLess(header.recipients.height(), 200)
+        self.assertGreater(header.recipients.verticalScrollBar().maximum(), 0)
+        self.assertGreater(self.window._preview_body.height(), 200)
+
+    def show_attachments(self, count):
+        self.window._on_message_clicked(self.model.index(0))
+        self.window._on_body_fetched("A", True, {
+            "item_id": "A", "body": "Hi", "to": "me@x.com", "cc": "",
+            "attachments": [{"name": f"Future Price Analysis - Warehouse {i}.xlsx", "size": 48000} for i in range(count)]})
+        spin(0.1)
+        return self.window._preview_header.attachments.grid
+
+    def test_many_attachments_stay_readable(self):
+        grid = self.show_attachments(34)
+        cards = grid.widget().findChildren(QFrame, "attachCard")
+        self.assertEqual(len(cards), 34)
+        self.assertEqual(self.window._preview_header.attachments.count.text(), "34 attachments")
+        for card in cards:
+            self.assertGreaterEqual(card.width(), card.minimumSizeHint().width())
+            self.assertGreaterEqual(card.height(), card.sizeHint().height())
+            self.assertLessEqual(card.geometry().right(), grid.viewport().width())
+        self.assertEqual(len({card.pos().toTuple() for card in cards}), 34)
+        self.assertGreater(grid.verticalScrollBar().maximum(), 0)
+        self.assertGreater(self.window._preview_body.height(), 200)
+
+    def test_attachments_are_replaced(self):
+        self.show_attachments(34)
+        grid = self.show_attachments(1)
+        # The old ones are hidden until Qt deletes them
+        self.assertEqual(sum(not card.isHidden() for card in grid.widget().findChildren(QFrame, "attachCard")), 1)
+        self.assertEqual(grid.verticalScrollBar().maximum(), 0)
+        self.assertTrue(self.window._preview_header.attachments.count.isHidden())
+        self.assertTrue(self.show_attachments(0).parent().isHidden())
+
+    def test_click_opens_attachment(self):
+        grid = self.show_attachments(3)
+        card = grid.widget().findChildren(QFrame, "attachCard")[1]
+        left = Qt.MouseButton.LeftButton
+        with mock.patch.object(self.window, "_open_attachment_direct") as open_file:
+            QTest.mouseClick(card, left)
+            self.assertEqual(open_file.call_count, 1)
+            self.assertEqual(open_file.call_args.args[0]["name"], "Future Price Analysis - Warehouse 1.xlsx")
+            QTest.mouseClick(card.findChildren(QLabel)[1], left)  # On its name
+            self.assertEqual(open_file.call_count, 2)
+            QTest.mouseClick(card, Qt.MouseButton.RightButton)
+            QTest.mousePress(card, left)
+            QTest.mouseRelease(card, left, pos=QPoint(-20, -20))
+            self.assertEqual(open_file.call_count, 2)
+            # What a real double-click sends
+            QTest.mouseClick(card, left)
+            QTest.mouseDClick(card, left)
+            QTest.mouseRelease(card, left)
+            self.assertEqual(open_file.call_count, 3)
+
+    def test_message_window_shows_attachments(self):
+        attachments = [{"name": f"Report {i}.pdf", "size": 48000, "url": f"/file/{i}"} for i in range(34)]
+        account_id = self.window._current_account_id
+        window = app_module.MessageWindow(self.window, raw_message("A"), {"body": "Hi", "attachments": attachments},
+                                          account_id=account_id)
+        self.window._message_windows.append(window)
+        window.show()
+        spin(0.1)
+        self.assertEqual(window._header.attachments.count.text(), "34 attachments")
+        self.assertGreater(window.body_text.height(), 150)
+        self.window._current_account_id = None  # The window keeps using its own account
+        actions = window._header.attachments.grid.widget().findChildren(QFrame, "attachCard")[3].findChild(QMenu).actions()
+        session = mock.Mock()
+        session.config.server = "server"
+        with mock.patch.object(self.window.kerio_pool, "get_session", return_value=session) as get_session, \
+                mock.patch.object(self.window, "_open_attachment") as open_file, \
+                mock.patch.object(self.window, "_save_attachment") as save_file, \
+                mock.patch.object(app_module.QFileDialog, "getSaveFileName", return_value=("/x/y.pdf", "")):
+            for action in actions:
+                action.trigger()
+        get_session.assert_called_with(account_id)
+        open_file.assert_called_once_with("https://server/file/3", "Report 3.pdf", session)
+        save_file.assert_called_once_with("https://server/file/3", "/x/y.pdf", session)
+
+    def test_message_window_shows_the_same_images(self):
+        def shown_in_window(row):
+            with mock.patch.object(app_module, "display_html", return_value=("Hi", False)) as display:
+                self.window._on_message_double_clicked(self.model.index(row))
+                if not display.called:
+                    self.fetch.call_args.kwargs["callback"](True, body("ABCD"[row]), None)
+            return display.call_args.args[2]
+
+        def body(item_id):
+            return {"item_id": item_id, "body": '<img src="https://x.com/a.png">', "body_type": "html", "to": "", "cc": ""}
+
+        self.window._on_message_clicked(self.model.index(0))
+        self.window._on_body_fetched("A", True, body("A"))
+        self.assertFalse(shown_in_window(0))
+        self.window._load_images_once()
+        self.assertTrue(shown_in_window(0))
+        self.assertFalse(shown_in_window(1))  # Loaded for the first message only
+        with mock.patch.object(self.window.blocklist_manager, "is_trusted_sender", lambda email: email == "B@x.com"):
+            self.assertTrue(shown_in_window(1))
+            self.assertFalse(shown_in_window(2))
+
+    def open_with_image(self):
+        full_data = {"body": '<p>Hi</p><img src="https://x.invalid/a.png">', "body_type": "html", "to": "me@x.com"}
+        window = app_module.MessageWindow(self.window, raw_message("A"), full_data,
+                                          account_id=self.window._current_account_id)
+        self.window._message_windows.append(window)
+        window.show()
+        return window
+
+    def test_message_window_can_load_images(self):
+        window = self.open_with_image()
+        banner = window._images_banner
+        self.assertFalse(banner.isHidden())
+        with mock.patch.object(window, "_show_compose") as show:
+            for action in (window._reply, window._reply_all, window._forward):
+                action()
+                self.assertFalse([*show.call_args.kwargs.values()][0]["allow_remote_images"])
+            with mock.patch.object(window.body_text, "setHtml") as set_html, \
+                    mock.patch.object(self.window.blocklist_manager, "add_trusted_sender") as trust:
+                QTest.mouseClick(banner.load_button, Qt.MouseButton.LeftButton)
+            self.assertIn("https://x.invalid/a.png", set_html.call_args.args[0])
+            trust.assert_not_called()
+            self.assertTrue(banner.isHidden())
+            for action in (window._reply, window._reply_all, window._forward):
+                action()
+                self.assertTrue([*show.call_args.kwargs.values()][0]["allow_remote_images"])
+
+    def test_message_window_can_trust_the_sender(self):
+        window = self.open_with_image()
+        self.assertIn("A@x.com", window._images_banner.trust_button.text())
+        with mock.patch.object(self.window.blocklist_manager, "add_trusted_sender") as trust:
+            QTest.mouseClick(window._images_banner.trust_button, Qt.MouseButton.LeftButton)
+        trust.assert_called_once_with("A@x.com")
+        self.assertTrue(window._images_banner.isHidden())
+        window._reply()
+        self.assertTrue(window._compose_widget._allow_remote_images)
+
+    def test_compose_wraps_attachments(self):
+        widget = self.compose(attachments=[{"name": f"Report {i}.pdf", "content": b"x"} for i in range(34)])
+        widget.resize(800, 700)
+        widget.show()
+        widget._update_attachments_display()
+        spin(0.1)
+        grid = widget._attachments_area.grid
+        self.assertGreater(widget.body_edit.height(), 150)
+        self.assertLess(grid.height(), 250)
+        bar = grid.verticalScrollBar()
+        bar.setValue(bar.maximum() // 2)
+        position = bar.value()
+        self.assertGreater(position, 0)
+        widget._remove_attachment(10)
+        self.assertEqual(widget._attachments_area.count.text(), "33 attachments")
+        self.assertNotIn("Report 10.pdf", [att["name"] for att in widget._attachments])
+        self.assertEqual(bar.value(), position)
+        for _ in range(33):
+            widget._remove_attachment(0)
+        self.assertTrue(widget._attachments_area.isHidden())
+
+    def forward_files(self, download, in_window=False):
+        """Forward an email with three files. download(url, name) stands in for the server."""
+        files = [{"name": f"Report {i}.pdf", "size": 2048, "url": f"/file/{i}"} for i in range(3)]
+        full_data = {"item_id": "A", "body": "Hi", "to": "me@x.com", "cc": "", "attachments": files}
+        session = mock.Mock()
+        session.download_attachment.side_effect = download
+        patcher = mock.patch.object(self.window.kerio_pool, "get_session", return_value=session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        if in_window:
+            window = app_module.MessageWindow(self.window, raw_message("A"), full_data,
+                                              account_id=self.window._current_account_id)
+            self.window._message_windows.append(window)
+            window.show()
+        else:
+            window = self.window
+            window._on_message_clicked(self.model.index(0))
+            window._on_body_fetched("A", True, full_data)
+        window._forward()
+        widget = window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        widget.to_edit.setText("b@x.com")
+        return widget
+
+    def test_forward_brings_the_attachments(self):
+        for in_window in (False, True):
+            with self.subTest(in_window=in_window), \
+                    mock.patch.object(self.window.sync_manager, "send_message") as send:
+                widget = self.forward_files(lambda url, name: f"content of {url}".encode(), in_window)
+                wait(lambda: all(att["content"] for att in widget._attachments))
+                self.assertEqual(widget._attachments_area.count.text(), "3 attachments")
+                widget._send()
+                self.assertEqual([(att["name"], att["content"]) for att in send.call_args.kwargs["attachments"]],
+                                 [(f"Report {i}.pdf", f"content of /file/{i}".encode()) for i in range(3)])
+                widget._closing = True  # Don't ask about it afterwards
+
+    def test_forward_is_not_sent_without_its_attachments(self):
+        ready = threading.Event()
+        self.addCleanup(ready.set)
+        broken = {"/file/1"}
+
+        def download(url, name):
+            ready.wait(5)
+            if url in broken:
+                raise OSError("no connection")
+            return b"x"
+
+        widget = self.forward_files(download)
+        with mock.patch.object(self.window.sync_manager, "send_message") as send, \
+                mock.patch.object(app_module.QMessageBox, "warning") as warning:
+            widget._send()
+            self.assertIn("still being downloaded", warning.call_args.args[2])
+            ready.set()
+            wait(lambda: widget._attachments[2]["content"])
+            spin(0.1)
+            widget._send()
+            self.assertIn("Report 1.pdf: no connection", warning.call_args.args[2])
+            send.assert_not_called()
+            broken.clear()
+            cards = [c for c in widget._attachments_area.grid.widget().findChildren(QFrame, "attachCard") if not c.isHidden()]
+            cards[1].findChild(QMenu).actions()[0].trigger()  # Try Again
+            wait(lambda: widget._attachments[1]["content"])
+            widget._send()
+            self.assertEqual(len(send.call_args.kwargs["attachments"]), 3)
+        widget._closing = True
+
+    def test_closing_while_attachments_download(self):
+        ready = threading.Event()
+        self.addCleanup(ready.set)
+        widget = self.forward_files(lambda url, name: ready.wait(5) and b"x")
+        widget._closing = True
+        self.window._on_compose_done()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        ready.set()
+        spin(0.3)
+        self.assertIsNone(self.window._compose_widget)
+
+    def test_only_images_in_the_body_are_hidden_from_the_attachments(self):
+        session = mock.Mock()
+        session.config.server = "server"
+        session.call.return_value = {"result": [{
+            "displayableParts": [{"contentType": "ctTextHtml", "content": '<img src="cid:logo">'}],
+            "attachments": [{"name": "logo.png", "contentId": "logo", "url": "/logo"},
+                            {"name": "SOP.pdf", "contentId": "f_123", "url": "/sop"},
+                            {"name": "plain.pdf", "url": "/plain"}]}]}
+        manager = SyncManager(mock.Mock(**{"get_session.return_value": session}), mock.Mock())
+        self.addCleanup(manager.shutdown)
+        results = []
+        manager.fetch_message_body(1, "A", callback=lambda *args: results.append(args))
+        wait(lambda: results)
+        self.assertTrue(results[0][0], results)
+        self.assertEqual([att["name"] for att in results[0][1]["attachments"]], ["SOP.pdf", "plain.pdf"])
+        self.assertIn("https://server/logo", results[0][1]["body"])
+
+    def test_shift_tab_leaves_the_body(self):
+        self.window._show_compose()
+        widget = self.window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        widget._attachments = [{"name": "a.pdf", "content": b"x"}]
+        widget._update_attachments_display()
+        self.window.activateWindow()
+        widget.body_edit.setFocus()
+        spin(0.3)
+        body = widget.body_edit.focusProxy() or widget.body_edit
+        QTest.keyClick(body, Qt.Key.Key_Tab)  # Still types a tab
+        spin(0.2)
+        self.assertIn("\t", widget.body_edit._run_js_sync('document.getElementById("editor").textContent'))
+        for field in (widget.subject_edit, widget.cc_edit, widget.to_edit):
+            QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+            spin(0.1)
+            self.assertIs(QApplication.focusWidget(), field)
+
+    def test_contact_fields_report_typing(self):
+        editor = MultiValueEditor("email")
+        self.addCleanup(editor.deleteLater)
+        editor.set_edit_mode(True)
+        changes = []
+        editor.valueChanged.connect(lambda: changes.append(True))
+        editor._widgets[0][0].setText("a@x.com")
+        self.assertEqual(len(changes), 1)
+
+    def test_mail_shortcuts_are_off_in_contacts(self):
+        self.list.selectAll()
+        self.window._on_module_selected("contacts")
+        with mock.patch.object(self.window.sync_manager, "delete_message") as delete:
+            QTest.keyClick(self.window, Qt.Key.Key_Delete)
+            delete.assert_not_called()
+
+    def test_dark_mode(self):
+        self.addCleanup(theme.set_dark, False)
+        window = self.window
+        window._on_message_clicked(self.model.index(0))
+        window._show_compose()
+        window._on_message_double_clicked(self.model.index(0))
+        on_body = self.fetch.call_args.kwargs["callback"]
+        on_body(True, {"item_id": "A", "body": "Hi", "to": "", "cc": ""}, None)
+        self.assertEqual(len(window._message_windows), 1)
+
+        def lightness():
+            """Get how light the background of each part is."""
+            spin(0.3)
+            parts = [window._folder_panel, self.list.viewport(), window._module_switcher,
+                     window._compose_widget, window._message_windows[0]._message_widget]
+            return [part.grab().toImage().pixelColor(part.width() // 2, part.height() - 2).lightness() for part in parts]
+
+        self.assertGreater(min(lightness()), 200)
+        icon = window._reply_action.icon().pixmap(20, 20).toImage()
+        window._dark_mode_action.trigger()
+        self.assertTrue(window._dark_mode_action.isChecked())
+        self.assertLess(max(lightness()), 70)
+        self.assertNotEqual(window._reply_action.icon().pixmap(20, 20).toImage(), icon)
+        self.assertEqual(window.db.get_setting("theme"), "Dark")
+        window._dark_mode_action.trigger()
+        self.assertFalse(window._dark_mode_action.isChecked())
+        self.assertGreater(min(lightness()), 200)
+        self.assertEqual(window._reply_action.icon().pixmap(20, 20).toImage(), icon)
+
+    def test_dark_mode_is_remembered(self):
+        self.addCleanup(theme.set_dark, False)
+        self.window.db.set_setting("theme", "Dark")
+        with mock.patch.object(app_module, "Database", lambda: self.window.db):
+            other = app_module.MailbenchWindow()
+        other._refresh_timer.stop()
+        self.window._message_windows.append(other)  # Gets destroyed afterwards
+        self.addCleanup(other.sync_manager.shutdown)
+        self.assertTrue(theme.is_dark())
+        self.assertTrue(other._dark_mode_action.isChecked())
+
+    def test_folder_counts(self):
+        panel = self.window._folder_panel
+        panel.set_account(1, "me", "me@x.com", connected=True)
+        panel.add_folder(1, "i", "INBOX", 3)
+        item = panel._folder_items["1:i"]
+        self.assertEqual((item.text(), item.data(COUNT_ROLE)), ("INBOX", 3))
+        panel.update_unread_count(1, "i", 0)
+        self.assertEqual((item.text(), item.data(COUNT_ROLE)), ("INBOX", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
