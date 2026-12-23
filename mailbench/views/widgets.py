@@ -149,6 +149,9 @@ class SideDelegate(QStyledItemDelegate):
 
         icon = index.data(ICON_ROLE)
         if icon:
+            if not index.model().hasChildren(index):
+                # Without an arrow, so its room can be used. The icon starts right below the text of the parent.
+                area.setLeft(area.left() - self.parent().indentation())
             get_icon(icon, theme.ACCENT_TEXT if selected else "").paint(painter, QRect(area.left(), area.top(), 18, area.height()))
             area.setLeft(area.left() + 26)
 

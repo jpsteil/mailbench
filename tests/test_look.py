@@ -16,7 +16,7 @@ from mailbench.app import MessageListModel, day_heading, display_html
 from mailbench.kerio_client import SyncManager
 from mailbench.quoted_text import fold_quotes, text_to_html
 from mailbench.views.contact_detail import MultiValueEditor
-from mailbench.views.widgets import COUNT_ROLE
+from mailbench.views.widgets import COUNT_ROLE, ICON_ROLE
 
 TODAY = date.today()
 
@@ -591,6 +591,28 @@ class MailViewTests(WindowTestCase):
         self.assertTrue(switcher.isVisible())
         self.assertGreater(window._content_stack.x(), 40)
         self.assertGreater(switcher._buttons["notes"].y(), switcher._buttons["mail"].y())
+
+    def test_folders_start_below_the_text_of_their_group(self):
+        panel, tree = self.window._folder_panel, self.window._folder_panel._tree
+        panel.set_account(1, "me", "me@x.com", connected=True)
+        panel.add_folder(1, "in", "INBOX")
+        panel.add_folder(1, "work", "Work", is_base_folder=False)
+        panel.set_folders_expanded(True)
+        spin(0.1)
+
+        def left(item):
+            """Get where the text or icon of a row starts, leaving out the arrow."""
+            rect = tree.visualRect(panel._model.indexFromItem(item))
+            image = tree.viewport().grab(rect.adjusted(-rect.left(), 0, 0, 0)).toImage()
+            start = 0 if item.data(ICON_ROLE) else rect.left()
+            background = image.pixelColor(image.width() - 3, 3).lightness()
+            return next(x for x in range(start, image.width()) for y in range(5, image.height() - 5)
+                        if abs(image.pixelColor(x, y).lightness() - background) > 60)
+
+        account, group = panel._account_item, panel._folders_group
+        self.assertAlmostEqual(left(panel._folder_items["1:in"]), left(account), delta=3)
+        self.assertAlmostEqual(left(panel._folder_items["1:work"]), left(group), delta=3)
+        self.assertGreater(left(group), left(account) + 5)
 
     def test_buttons_fit(self):
         self.window._on_message_clicked(self.model.index(0))
