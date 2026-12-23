@@ -12,15 +12,16 @@ from pathlib import Path
 from unittest import mock
 
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QSystemTrayIcon
 
 from mailbench import log as log_module
 from mailbench import theme
 from mailbench.dialogs.dialogs import SettingsDialog
 from mailbench.kerio_client import KerioError
 from mailbench.opened_files import OpenedFiles
+from mailbench.version import __version__
 from tests.test_review_fixes import (  # noqa: F401
-    CANCEL, DISCARD, WindowTestCase, answers, spin, tearDownModule, wait, warnings
+    CANCEL, DISCARD, NO, YES, WindowTestCase, answers, spin, tearDownModule, wait, warnings
 )
 
 SAVE = QMessageBox.StandardButton.Save
@@ -248,6 +249,45 @@ class SettingsTests(WindowTestCase):
                     background = max(set(colors), key=colors.count)
                     strongest = max(colors) if setting == "Dark" else min(colors)
                     self.assertGreater(abs(strongest - background), 150, (setting, widget))
+
+
+class UpdateTests(WindowTestCase):
+    def check(self, latest, reply=NO):
+        """Click the button in the settings, and get the dialogs shown."""
+        shown = []
+        dialog = SettingsDialog(self.window, self.window.db, self.window)
+        dialog.show()
+        self.addCleanup(dialog.deleteLater)
+        button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check for Updates")
+        with mock.patch("mailbench.version.get_pypi_version", lambda: latest), \
+                mock.patch.object(QMessageBox, "information", lambda parent, title, text: shown.append(text)), \
+                mock.patch.object(self.window, "_run_upgrade") as upgrade, \
+                warnings() as failed, answers(reply) as asked:
+            button.click()
+            wait(lambda: shown or failed or asked)
+        dialog.hide()
+        self.assertFalse(self.window._checking_updates)
+        return shown, failed, asked, upgrade.call_count
+
+    def test_up_to_date(self):
+        shown, failed, asked, upgrades = self.check(__version__)
+        self.assertIn(__version__, shown[0])
+        self.assertEqual((failed, asked, upgrades), ([], [], 0))
+        self.assertIsNone(self.window._update_btn)
+
+    def test_offline(self):
+        shown, failed, asked, _ = self.check(None)
+        self.assertEqual((shown, len(failed), asked), ([], 1, []))
+
+    def test_new_version(self):
+        _, _, asked, upgrades = self.check("99.0.0")
+        self.assertIn("99.0.0", asked[0])
+        self.assertEqual(upgrades, 0)
+        self.assertIn("99.0.0", self.window._update_btn.text())
+        self.assertEqual(self.check("99.0.1", YES)[3], 1)
+        self.assertIn("99.0.1", self.window._update_btn.text())
+        self.window._upgrade_result = (True, "")
+        self.assertIn("Restart", self.check("99.0.1")[0][0])
 
 
 class PopupTests(WindowTestCase):

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from mailbench.kerio_client import KerioConfig, KerioSession
+from mailbench.version import __version__
 
 
 class AccountDialog(QDialog):
@@ -399,6 +400,10 @@ class SettingsDialog(QDialog):
         add_section("Desktop")
         add_row("App launcher", add_button("Install", self._install_launcher),
                 add_button("Remove", self._remove_launcher))
+
+        add_section("Updates")
+        add_row(f"Version {__version__}", add_button("Check for Updates",
+                                                     lambda: self.app.check_for_updates_now(self)))
 
         layout.addStretch()
         layout.addSpacing(12)

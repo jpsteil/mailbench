@@ -36,6 +36,8 @@ from PySide6.QtGui import (
     QShortcut, QPixmap, QDrag, QDesktopServices
 )
 
+from shiboken6 import isValid
+
 from mailbench.database import Database
 from mailbench.kerio_client import KerioConnectionPool, SyncManager, KerioConfig
 from mailbench.blocklist import BlocklistManager
@@ -1268,6 +1270,8 @@ class MailbenchWindow(QMainWindow):
 
         # Update notification button (hidden until update available)
         self._update_btn = None
+        self._upgrade_result = None  # (success, message) of the last upgrade
+        self._checking_updates = False
         self._available_version = None
 
         # Check for updates after startup, then every hour
@@ -1409,6 +1413,10 @@ class MailbenchWindow(QMainWindow):
         log_action = QAction("Show &Log File", self)
         log_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(get_log_path()))))
         help_menu.addAction(log_action)
+
+        updates_action = QAction("Check for &Updates...", self)
+        updates_action.triggered.connect(lambda: self.check_for_updates_now())
+        help_menu.addAction(updates_action)
 
         about_action = QAction("&About", self)
         about_action.triggered.connect(self._show_about)
@@ -3677,9 +3685,47 @@ class MailbenchWindow(QMainWindow):
         thread.start()
         QTimer.singleShot(3000, on_done)
 
+    def check_for_updates_now(self, parent=None):
+        """Check for updates because the user asked for it, and always tell the result."""
+        parent = parent or self
+        if self._upgrade_result and self._upgrade_result[0]:
+            QMessageBox.information(parent, "Updates", "Mailbench has been upgraded. Restart it to use the new version.")
+            return
+        if self._update_btn and not self._update_btn.isEnabled():
+            QMessageBox.information(parent, "Updates", "Mailbench is being upgraded right now.")
+            return
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        self._statusbar.showMessage("Checking for updates...")
+
+        from mailbench.version import get_pypi_version, is_newer_version
+
+        def do_check():
+            latest = get_pypi_version()
+            self.after(0, lambda: on_checked(latest))
+
+        def on_checked(latest):
+            self._checking_updates = False
+            if self._statusbar.currentMessage() == "Checking for updates...":
+                self._statusbar.clearMessage()
+            window = parent if isValid(parent) and parent.isVisible() else self  # Settings may be closed by now
+            if not latest:
+                QMessageBox.warning(window, "Updates", "Could not check for updates. Check the internet connection "
+                                    "and try again.")
+            elif is_newer_version(latest, __version__):
+                self._available_version = latest
+                self._show_update_button()
+                self._on_upgrade_clicked(window)
+            else:
+                QMessageBox.information(window, "Updates", f"Mailbench is up to date (version {__version__}).")
+
+        threading.Thread(target=do_check, daemon=True).start()
+
     def _show_update_button(self):
         """Show upgrade button on menu bar."""
         if self._update_btn:
+            self._update_btn.setText(f"⬆ Upgrade to v{self._available_version}")
             return
 
         self._update_btn = QPushButton(f"⬆ Upgrade to v{self._available_version}")
@@ -3700,17 +3746,17 @@ class MailbenchWindow(QMainWindow):
             }
         """)
         self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._update_btn.clicked.connect(self._on_upgrade_clicked)
+        self._update_btn.clicked.connect(lambda: self._on_upgrade_clicked())
 
         # Add to menu bar corner
         self.menuBar().setCornerWidget(self._update_btn, Qt.Corner.TopRightCorner)
         self._update_btn.show()
         self.menuBar().update()
 
-    def _on_upgrade_clicked(self):
-        """Handle upgrade button click."""
+    def _on_upgrade_clicked(self, parent=None):
+        """Ask whether to upgrade."""
         result = QMessageBox.question(
-            self, "Upgrade Mailbench",
+            parent or self, "Upgrade Mailbench",
             f"Upgrade to Mailbench v{self._available_version}?\n\n"
             f"The application will restart after upgrading.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
