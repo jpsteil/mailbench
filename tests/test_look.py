@@ -477,6 +477,27 @@ class MailViewTests(WindowTestCase):
                                                        "Ann Moe <moe@x.com>", "new@y.com"])
         self.window._compose_widget._closing = True
 
+    def test_tab_takes_the_top_address(self):
+        field, popup, press = self.address_field()
+        cc = self.window._compose_widget.cc_edit
+        tab = Qt.Key.Key_Tab
+        press(*"ann", tab)
+        self.assertEqual(field.text(), "Ann Lee <ann@x.com>, ")
+        self.assertFalse(popup.isVisible())
+        self.assertIs(QApplication.focusWidget(), field)
+        press(*"ann", Qt.Key.Key_Down, tab)
+        self.assertEqual(field.text(), "Ann Lee <ann@x.com>, Ann Moe <moe@x.com>, ")
+        press(tab)  # Nothing to take, so on to the next field
+        self.assertIs(QApplication.focusWidget(), cc)
+        # Shift+Tab goes back and keeps what was typed
+        for key in "ann":
+            QTest.keyClick(cc._completer.popup() if cc._completer.popup().isVisible() else cc, key)
+        self.assertTrue(cc._completer.popup().isVisible())
+        QTest.keyClick(cc._completer.popup(), Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(cc.text(), "ann")
+        self.assertIs(QApplication.focusWidget(), field)
+        self.window._compose_widget._closing = True
+
     def test_other_ways_to_enter_addresses(self):
         field, popup, press = self.address_field()
         press(*"ann")
@@ -488,13 +509,12 @@ class MailViewTests(WindowTestCase):
         field.setCursorPosition(9)
         press(*"bob", Qt.Key.Key_Return)
         self.assertEqual(field.text(), 'a@y.com, "Smith, Bob" <bob@x.com>, c@y.com')
-        # Escape and Tab keep what was typed
-        for key in (Qt.Key.Key_Escape, Qt.Key.Key_Tab):
-            field.clear()
-            field.setFocus()
-            press(*"ann", key)
-            self.assertFalse(popup.isVisible(), key)
-            self.assertEqual(field.text(), "ann")
+        # Escape keeps what was typed, and then Tab leaves the field
+        field.clear()
+        press(*"ann", Qt.Key.Key_Escape)
+        self.assertFalse(popup.isVisible())
+        press(Qt.Key.Key_Tab)
+        self.assertEqual(field.text(), "ann")
         self.assertIs(QApplication.focusWidget(), self.window._compose_widget.cc_edit)
         press(*"zzz")
         self.assertFalse(popup.isVisible())

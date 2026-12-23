@@ -426,7 +426,7 @@ p {{ margin: 0; padding: 0; }}
 class AddressLineEdit(QLineEdit):
     """Line edit with email address autocomplete supporting multiple addresses.
 
-    Enter takes the highlighted suggestion, at first the top one, and gets ready for the next address.
+    Enter or Tab takes the highlighted suggestion, at first the top one, and gets ready for the next address.
     """
 
     def __init__(self, parent=None):
@@ -558,9 +558,15 @@ class AddressLineEdit(QLineEdit):
         return super().eventFilter(watched, event)
 
     def event(self, event):
-        """Close the suggestions when Tab leaves the field, which keeps what was typed."""
+        """Take the highlighted suggestion on Tab. Without any, or with Shift, it leaves the field as usual."""
         if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
-            self._completer.popup().hide()
+            popup = self._completer.popup()
+            if (event.key() == Qt.Key.Key_Tab and not event.modifiers()
+                    and popup.isVisible() and popup.currentIndex().isValid()):
+                self._insert_completion(popup.currentIndex().data())
+                event.accept()
+                return True
+            popup.hide()
         return super().event(event)
 
     def keyPressEvent(self, event):
