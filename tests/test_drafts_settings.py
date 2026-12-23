@@ -366,6 +366,7 @@ class OpenedFileTests(WindowTestCase):
         self.assertFalse(os.stat(path).st_mode & 0o222)
         long = files.add("ä" * 400 + ".pdf", b"x")
         self.assertTrue(long.endswith(".pdf"))
+        self.assertLessEqual(len(os.path.basename(long).encode()), 100)
         changed = files.add("b.txt", b"x")
         os.chmod(changed, 0o600)
         folder = files._folder

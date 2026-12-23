@@ -46,7 +46,7 @@ from mailbench.addresses import format_address
 from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
-from mailbench import theme
+from mailbench import theme, windows_taskbar
 from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
 from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
@@ -4004,6 +4004,8 @@ def main():
     app.setApplicationName("Mailbench")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Mailbench")
+    if sys.platform == "win32":
+        windows_taskbar.set_up(app)
 
     # Enable high DPI scaling
     # app.setStyle("Fusion")  # Disabled - was breaking menu hover on some systems

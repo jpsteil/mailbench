@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-_tmp = tempfile.TemporaryDirectory()
+_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows can't delete files in use
 os.environ["XDG_CONFIG_HOME"] = _tmp.name
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")

@@ -31,9 +31,10 @@ class OpenedFiles:
             self._folder = tempfile.mkdtemp(prefix=_PREFIX)
         name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "attachment"
         stem, extension = os.path.splitext(name)
-        while len((stem + extension).encode()) > 200 and stem:
+        # Windows allows 260 characters for the whole path
+        while len((stem + extension).encode()) > 100 and stem:
             stem = stem[:-1]
-        path = os.path.join(tempfile.mkdtemp(dir=self._folder), stem + extension[:50])
+        path = os.path.join(tempfile.mkdtemp(dir=self._folder), stem + extension[:20])
         with open(path, "wb") as f:
             f.write(content)
         os.chmod(path, stat.S_IRUSR)

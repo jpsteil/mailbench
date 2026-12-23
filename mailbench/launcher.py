@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mailbench import windows_taskbar
+
 log = logging.getLogger(__name__)
 
 
@@ -186,7 +188,7 @@ def create_windows_launcher():
         "MAILBENCH_SHORTCUT": str(shortcut),
         "MAILBENCH_TARGET": str(python),
         "MAILBENCH_FOLDER": str(Path.home() if installed else package.parent),
-        "MAILBENCH_ICON": str(package / "resources" / "mailbench.ico"),
+        "MAILBENCH_ICON": str(windows_taskbar.ICON_PATH),
     }
     powershell = (Path(os.environ.get("SystemRoot", r"C:\Windows"))
                   / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
@@ -203,6 +205,7 @@ def create_windows_launcher():
         print(f"Failed to create the shortcut: {error}")
         return False
 
+    windows_taskbar.mark_shortcut(shortcut)
     _remove_files(*_old_windows_launchers())
     print(f"Created shortcut: {shortcut}")
     return True

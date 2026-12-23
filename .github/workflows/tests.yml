@@ -40,3 +40,28 @@ jobs:
 
       - name: Run the tests
         run: python -m unittest
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QTWEBENGINE_DISABLE_SANDBOX: '1'
+      QTWEBENGINE_CHROMIUM_FLAGS: --disable-gpu
+      PYTHONIOENCODING: utf-8  # For the test output only
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Use a time zone with daylight saving time, as the calendar tests need one
+        run: tzutil /s "Central Standard Time"
+
+      - name: Install Mailbench
+        run: pip install .
+
+      - name: Run the tests
+        run: python -m unittest

@@ -108,6 +108,10 @@ class FakeServer:
 
 class DataTests(unittest.TestCase):
     def setUp(self):
+        if not hasattr(clock, "tzset"):  # Windows can't change it for one program
+            if format_datetime(datetime(2026, 7, 5, 9)) != "20260705T090000-0500":
+                self.skipTest("Needs the time zone of Chicago")
+            return
         # A zone with daylight saving time, whatever this computer uses
         patcher = mock.patch.dict("os.environ", {"TZ": "America/Chicago"})
         patcher.start()
