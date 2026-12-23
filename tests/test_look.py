@@ -519,7 +519,9 @@ class MailViewTests(WindowTestCase):
         field, popup, press = self.address_field()
         press(*"ann")
         self.assertTrue(popup.isVisible())
-        self.window.resize(self.window.width() - 20, self.window.height())
+        width = self.window.width()
+        self.window.resize(width + 20, self.window.height())  # Wide fonts can prevent a smaller size
+        self.assertNotEqual(self.window.width(), width)
         spin(0.1)
         self.assertFalse(popup.isVisible())
 
@@ -570,9 +572,12 @@ class MailViewTests(WindowTestCase):
     def test_buttons_fit(self):
         self.window._on_message_clicked(self.model.index(0))
         row = self.window._preview_header.buttons
-        for width, style in ((700, Qt.ToolButtonStyle.ToolButtonTextBesideIcon),
-                             (200, Qt.ToolButtonStyle.ToolButtonIconOnly),
-                             (700, Qt.ToolButtonStyle.ToolButtonTextBesideIcon)):
+        for button in row._buttons:
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        needed = row._layout.sizeHint().width()  # Depends on the font
+        for width, style in ((needed + 50, Qt.ToolButtonStyle.ToolButtonTextBesideIcon),
+                             (needed - 50, Qt.ToolButtonStyle.ToolButtonIconOnly),
+                             (needed + 50, Qt.ToolButtonStyle.ToolButtonTextBesideIcon)):
             row.resize(width, row.height())
             self.assertEqual({button.toolButtonStyle() for button in row._buttons}, {style})
 
