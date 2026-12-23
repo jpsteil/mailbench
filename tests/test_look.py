@@ -432,6 +432,74 @@ class MailViewTests(WindowTestCase):
         self.assertEqual([att["name"] for att in results[0][1]["attachments"]], ["SOP.pdf", "plain.pdf"])
         self.assertIn("https://server/logo", results[0][1]["body"])
 
+    def address_field(self):
+        """Get a To field with suggestions, and a function that types into it like a keyboard."""
+        self.window._show_compose()
+        widget = self.window._compose_widget
+        widget.set_address_book([{"name": name, "email": email, "type": "user"} for name, email in
+                                 (("Ann Lee", "ann@x.com"), ("Ann Moe", "moe@x.com"), ("Smith, Bob", "bob@x.com"))])
+        self.window.activateWindow()
+        field = widget.to_edit
+        field.setFocus()
+        spin(0.2)
+        popup = field._completer.popup()
+
+        def press(*keys):
+            for key in keys:
+                # An open popup gets the keys instead
+                QTest.keyClick(popup if popup.isVisible() else field, key)
+
+        return field, popup, press
+
+    def test_enter_takes_the_top_address(self):
+        field, popup, press = self.address_field()
+        enter, down = Qt.Key.Key_Return, Qt.Key.Key_Down
+        press(*"ann")
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(popup.currentIndex().data(), "Ann Lee <ann@x.com>")
+        press(enter)
+        self.assertEqual(field.text(), "Ann Lee <ann@x.com>, ")
+        self.assertFalse(popup.isVisible())
+        press(*"bob", enter)
+        self.assertEqual(field.text(), 'Ann Lee <ann@x.com>, "Smith, Bob" <bob@x.com>, ')
+        press(*"ann", down, enter)
+        self.assertTrue(field.text().endswith(", Ann Moe <moe@x.com>, "), field.text())
+        press(*"new@y.com", enter)  # Not in the address book
+        self.assertTrue(field.text().endswith(", new@y.com, "), field.text())
+        before = field.text()
+        press(enter)  # Nothing to finish
+        self.assertEqual(field.text(), before)
+
+        with mock.patch.object(self.window.sync_manager, "send_message") as send:
+            wait(lambda: self.window._compose_widget.body_edit._ready)
+            self.window._compose_widget._send()
+        self.assertEqual(send.call_args.kwargs["to"], ["Ann Lee <ann@x.com>", '"Smith, Bob" <bob@x.com>',
+                                                       "Ann Moe <moe@x.com>", "new@y.com"])
+        self.window._compose_widget._closing = True
+
+    def test_other_ways_to_enter_addresses(self):
+        field, popup, press = self.address_field()
+        press(*"ann")
+        QTest.mouseClick(popup.viewport(), Qt.MouseButton.LeftButton,
+                         pos=popup.visualRect(popup.model().index(1, 0)).center())
+        self.assertEqual(field.text(), "Ann Moe <moe@x.com>, ")
+        # Between others
+        field.setText("a@y.com, , c@y.com")
+        field.setCursorPosition(9)
+        press(*"bob", Qt.Key.Key_Return)
+        self.assertEqual(field.text(), 'a@y.com, "Smith, Bob" <bob@x.com>, c@y.com')
+        # Escape and Tab keep what was typed
+        for key in (Qt.Key.Key_Escape, Qt.Key.Key_Tab):
+            field.clear()
+            field.setFocus()
+            press(*"ann", key)
+            self.assertFalse(popup.isVisible(), key)
+            self.assertEqual(field.text(), "ann")
+        self.assertIs(QApplication.focusWidget(), self.window._compose_widget.cc_edit)
+        press(*"zzz")
+        self.assertFalse(popup.isVisible())
+        self.window._compose_widget._closing = True
+
     def test_shift_tab_leaves_the_body(self):
         self.window._show_compose()
         widget = self.window._compose_widget

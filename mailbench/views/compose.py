@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QSizePolicy, QFrame, QCompleter,
     QMenu, QToolButton, QApplication, QColorDialog, QInputDialog
 )
-from PySide6.QtCore import Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
+from PySide6.QtCore import QEvent, Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
 from PySide6.QtGui import (
     QFont, QTextCharFormat, QAction, QKeySequence, QShortcut, QTextCursor,
     QTextBlockFormat
@@ -421,16 +421,21 @@ p {{ margin: 0; padding: 0; }}
 
 
 class AddressLineEdit(QLineEdit):
-    """Line edit with email address autocomplete supporting multiple addresses."""
+    """Line edit with email address autocomplete supporting multiple addresses.
+
+    Enter takes the highlighted suggestion, at first the top one, and gets ready for the next address.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._finishing = False  # An address is being filled in, so don't suggest anything for it
         self._addresses = []  # Display strings: "Name <email>" or "email"
         self._completer = QCompleter(self)
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self._completer.setWidget(self)
         self._completer.activated.connect(self._insert_completion)
+        self._completer.popup().installEventFilter(self)
         # Don't use setCompleter - we manage it manually for multi-address support
         self.textChanged.connect(self._on_text_changed)
 
@@ -473,25 +478,63 @@ class AddressLineEdit(QLineEdit):
 
     def _on_text_changed(self, text):
         """Handle text changes to show completer for current address."""
+        if self._finishing:
+            return
         current_addr = self._get_current_address_text()
         if len(current_addr) >= 1:
             self._completer.setCompletionPrefix(current_addr)
             if self._completer.completionCount() > 0:
                 self._completer.complete()
+                popup = self._completer.popup()
+                popup.setCurrentIndex(popup.model().index(0, 0))
+            else:
+                self._completer.popup().hide()
         else:
             self._completer.popup().hide()
 
     def _insert_completion(self, text):
-        """Insert selected completion, handling comma-separated addresses."""
+        """Put an address in place of the current one, and the cursor where the next one goes."""
         prefix = self._get_current_prefix()
         # Keep the addresses after the current one (in case user is editing in the middle)
         cursor_pos = self.cursorPosition()
         after = [p for p in separator_positions(self.text()) if p >= cursor_pos]
-        suffix = self.text()[after[0]:] if after else ""
+        rest = self.text()[after[0] + 1:].lstrip() if after else ""
 
-        self.setText(prefix + text + suffix)
-        # Position cursor after the inserted address
-        self.setCursorPosition(len(prefix + text))
+        start = f"{prefix}{text}, "
+        self._finishing = True
+        self.setText(start + rest)
+        self._finishing = False
+        self.setCursorPosition(len(start))
+        self._completer.popup().hide()
+
+    def eventFilter(self, watched, event):
+        """Let Escape close the suggestions, instead of being a shortcut of the window."""
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
+    def event(self, event):
+        """Close the suggestions when Tab leaves the field, which keeps what was typed."""
+        if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            self._completer.popup().hide()
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        """Finish the current address on Enter. Keys also get here while the suggestions are open."""
+        plain = not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and plain:
+            popup = self._completer.popup()
+            address = self._get_current_address_text()
+            if popup.isVisible() and popup.currentIndex().isValid():
+                address = popup.currentIndex().data()
+            elif self.cursorPosition() < len(self.text()) or not is_valid_address(address):
+                address = ""
+            if address:
+                self._insert_completion(address)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 class ComposeWidget(QWidget):
