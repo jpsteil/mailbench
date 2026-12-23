@@ -8,7 +8,7 @@ import unittest
 from tests.test_review_fixes import WindowTestCase, qapp, spin, tearDownModule, wait  # noqa: F401 (sets up Qt first)
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu, QWidget
 
 from mailbench import app as app_module
 from mailbench import theme
@@ -498,6 +498,39 @@ class MailViewTests(WindowTestCase):
         self.assertIs(QApplication.focusWidget(), self.window._compose_widget.cc_edit)
         press(*"zzz")
         self.assertFalse(popup.isVisible())
+        self.window._compose_widget._closing = True
+
+    def test_addresses_are_suggested_once(self):
+        field, popup, press = self.address_field()
+        field.set_address_book([
+            {"name": "Derick K", "email": "Derick@x.com", "type": "contact"},
+            {"name": "Derick Kling", "email": "derick@x.com", "type": "user"},
+            {"name": "", "email": "kling@x.com", "type": "user"},
+            {"name": "Eve Kling", "email": "kling@x.com ", "type": "recent"},
+            {"name": "No Kling", "email": "", "type": "contact"},
+        ])
+        press(*"kling")
+        model = popup.model()
+        self.assertEqual([model.index(row, 0).data() for row in range(model.rowCount())],
+                         ["Eve Kling <kling@x.com>", "Derick Kling <derick@x.com>"])
+        self.window._compose_widget._closing = True
+
+    def test_suggestions_close_with_the_window(self):
+        field, popup, press = self.address_field()
+        press(*"ann")
+        self.assertTrue(popup.isVisible())
+        self.window.resize(self.window.width() - 20, self.window.height())
+        spin(0.1)
+        self.assertFalse(popup.isVisible())
+
+        field.clear()
+        press(*"ann")
+        self.assertTrue(popup.isVisible())
+        other = QWidget()
+        self.addCleanup(other.deleteLater)
+        other.show()
+        other.activateWindow()
+        wait(lambda: not popup.isVisible())
         self.window._compose_widget._closing = True
 
     def test_shift_tab_leaves_the_body(self):

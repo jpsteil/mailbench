@@ -436,6 +436,10 @@ class AddressLineEdit(QLineEdit):
         self._completer.setWidget(self)
         self._completer.activated.connect(self._insert_completion)
         self._completer.popup().installEventFilter(self)
+        self._leave_timer = QTimer(self)
+        self._leave_timer.setSingleShot(True)
+        self._leave_timer.setInterval(500)
+        self._leave_timer.timeout.connect(self._close_if_left)
         # Don't use setCompleter - we manage it manually for multi-address support
         self.textChanged.connect(self._on_text_changed)
 
@@ -455,12 +459,15 @@ class AddressLineEdit(QLineEdit):
 
         sorted_addrs.sort(key=lambda x: (x[0], (x[1].get('name') or '').lower()))
 
-        # Build display strings
-        self._addresses = []
+        # Someone can be both a user and a contact, so list each address once, with the first name found
+        names = {}
         for _, addr in sorted_addrs:
-            name = addr.get('name', '')
-            email = addr.get('email', '')
-            self._addresses.append(format_address(name, email))
+            email = (addr.get('email') or '').strip()
+            if not email:
+                continue
+            entry = names.setdefault(email.lower(), [email, ''])
+            entry[1] = entry[1] or (addr.get('name') or '').strip()
+        self._addresses = [format_address(name, email) for email, name in names.values()]
 
         self._completer.setModel(QStringListModel(self._addresses, self._completer))
 
@@ -485,11 +492,29 @@ class AddressLineEdit(QLineEdit):
             self._completer.setCompletionPrefix(current_addr)
             if self._completer.completionCount() > 0:
                 self._completer.complete()
+                self._release_grab()
                 popup = self._completer.popup()
                 popup.setCurrentIndex(popup.model().index(0, 0))
             else:
                 self._completer.popup().hide()
         else:
+            self._completer.popup().hide()
+
+    def _release_grab(self):
+        """Let the desktop have its keys, like Print Screen, while the suggestions are open.
+
+        On X11 an open popup takes all keys and clicks. Qt sends it the ones for this window anyway.
+        """
+        handle = self._completer.popup().windowHandle()
+        if handle and QApplication.platformName() == "xcb":
+            handle.setKeyboardGrabEnabled(False)
+            handle.setMouseGrabEnabled(False)
+        # Clicks outside this window no longer close the suggestions, so watch for their effects
+        self.window().installEventFilter(self)
+
+    def _close_if_left(self):
+        """Close the suggestions if another window still has the keys."""
+        if QApplication.focusWindow() is not self.window().windowHandle():
             self._completer.popup().hide()
 
     def _insert_completion(self, text):
@@ -508,7 +533,22 @@ class AddressLineEdit(QLineEdit):
         self._completer.popup().hide()
 
     def eventFilter(self, watched, event):
-        """Let Escape close the suggestions, instead of being a shortcut of the window."""
+        """Close the suggestions when the window is left or moved, and on Escape.
+
+        Escape would otherwise be a shortcut of the window.
+        """
+        popup = self._completer.popup()
+        if watched is not popup:
+            if event.type() == QEvent.Type.WindowDeactivate:
+                self._leave_timer.start()
+            elif event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+                popup.hide()
+            return False
+        if event.type() == QEvent.Type.Close and QApplication.focusWindow() is None:
+            # The desktop took the keys, maybe for a screenshot, which should still show the suggestions
+            self._leave_timer.start()
+            event.ignore()
+            return True
         if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
             event.accept()
             return True
