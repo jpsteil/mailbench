@@ -11,9 +11,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtWidgets import QDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
 
 from mailbench import log as log_module
+from mailbench import theme
 from mailbench.dialogs.dialogs import SettingsDialog
 from mailbench.kerio_client import KerioError
 from mailbench.opened_files import OpenedFiles
@@ -222,6 +224,30 @@ class SettingsTests(WindowTestCase):
         again = SettingsDialog(self.window, self.window.db, self.window)
         self.assertEqual((again.popups_combo.currentData(), again.autosave_check.isChecked(),
                           again.save_dir_edit.text()), ("all", False, folder))
+
+    def test_menus_are_readable_on_windows(self):
+        """Windows gives menus its own text color, so they must not depend on it."""
+        window = self.window
+        self.addCleanup(QApplication.styleHints().unsetColorScheme)
+        self.addCleanup(window._apply_theme_setting, "Light")
+        menu_bar = window.menuBar()
+        menu = menu_bar.actions()[0].menu()
+        with mock.patch("sys.platform", "win32"):
+            for setting, text in (("Dark", "#000000"), ("Light", "#ffffff"), ("Dark", "#000000")):
+                window._apply_theme_setting(setting)
+                self.assertEqual(theme.is_dark(), setting == "Dark")
+                for widget in (menu_bar, menu):
+                    palette = widget.palette()
+                    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText, QPalette.ColorRole.Text):
+                        palette.setColor(role, QColor(text))
+                    widget.setPalette(palette)
+                    widget.ensurePolished()
+                    image = widget.grab().toImage()
+                    colors = [image.pixelColor(x, y).lightness()
+                              for x in range(image.width()) for y in range(image.height())]
+                    background = max(set(colors), key=colors.count)
+                    strongest = max(colors) if setting == "Dark" else min(colors)
+                    self.assertGreater(abs(strongest - background), 150, (setting, widget))
 
 
 class PopupTests(WindowTestCase):

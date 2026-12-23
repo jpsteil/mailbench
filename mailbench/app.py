@@ -1999,6 +1999,11 @@ class MailbenchWindow(QMainWindow):
 
     def _detect_dark_mode(self) -> bool:
         """Detect if dark mode should be used based on theme setting."""
+        if sys.platform == "win32":
+            # So Windows draws its parts, like title bars and lists, in the same colors
+            QApplication.styleHints().setColorScheme({
+                "Dark": Qt.ColorScheme.Dark, "Light": Qt.ColorScheme.Light,
+            }.get(self._theme_setting, Qt.ColorScheme.Unknown))  # Unknown follows Windows
         if self._theme_setting == "Dark":
             return True
         elif self._theme_setting == "Light":

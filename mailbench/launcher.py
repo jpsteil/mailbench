@@ -1,10 +1,14 @@
 """Desktop launcher creation for Mailbench."""
 
+import logging
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def get_executable_path():
@@ -132,53 +136,92 @@ exec {exec_path}
     return True
 
 
-def create_windows_launcher():
-    """Create a Start Menu shortcut for Windows."""
+# The values come from environment variables, so no character in a path needs escaping
+_SHORTCUT_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MAILBENCH_SHORTCUT)
+$shortcut.TargetPath = $env:MAILBENCH_TARGET
+$shortcut.Arguments = '-m mailbench'
+$shortcut.WorkingDirectory = $env:MAILBENCH_FOLDER
+$shortcut.IconLocation = $env:MAILBENCH_ICON + ',0'
+$shortcut.Description = 'Email client for Kerio Connect'
+$shortcut.WindowStyle = 1
+$shortcut.Save()
+"""
+
+
+def _windows_folder(name: str) -> Path:
+    """Get the user's 'Programs' (Start menu) or 'Desktop' folder, which can be in another place than usual."""
     try:
-        from pathlib import Path
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+            folder = Path(winreg.QueryValueEx(key, name)[0])
+            if folder.is_dir():
+                return folder
+    except (ImportError, OSError):
+        pass
+    if name == "Desktop":
+        return Path.home() / "Desktop"
+    return Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
-        start_menu = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
-        if not start_menu.exists():
-            print(f"Could not find Start Menu folder: {start_menu}")
-            return False
+def uses_desktop() -> bool:
+    """Check if the shortcut goes on the desktop, as Windows hides what Python from its Store adds to the Start menu."""
+    return "windowsapps" in sys.base_prefix.lower()
 
-        exec_path = shutil.which("mailbench.exe") or shutil.which("mailbench")
-        if not exec_path:
-            exec_path = f'"{sys.executable}" -m mailbench'
 
-        bat_file = start_menu / "Mailbench.bat"
-        content = f"""@echo off
-start "" {exec_path}
-"""
+def create_windows_launcher():
+    """Create a shortcut in the Start menu or on the desktop."""
+    shortcut = _windows_folder("Desktop" if uses_desktop() else "Programs") / "Mailbench.lnk"
+    # pythonw doesn't open a console window
+    python = Path(sys.executable).with_name("pythonw.exe")
+    if not python.exists():
+        python = Path(sys.executable)
+    package = Path(__file__).resolve().parent
+    installed = package.parent.name.lower() == "site-packages"
 
-        with open(bat_file, "w") as f:
-            f.write(content)
-
-        print(f"Created Windows Start Menu launcher: {bat_file}")
-        print("You can find Mailbench in your Start Menu.")
-        return True
-
-    except Exception as e:
-        print(f"Failed to create Windows launcher: {e}")
-
-        desktop = os.path.expanduser("~/Desktop")
-        if os.path.exists(desktop):
-            exec_path = shutil.which("mailbench.exe") or shutil.which("mailbench")
-            if not exec_path:
-                exec_path = f'"{sys.executable}" -m mailbench'
-
-            bat_file = os.path.join(desktop, "Mailbench.bat")
-            content = f"""@echo off
-start "" {exec_path}
-"""
-            with open(bat_file, "w") as f:
-                f.write(content)
-
-            print(f"Created Desktop launcher instead: {bat_file}")
-            return True
-
+    environment = {
+        **os.environ,
+        "MAILBENCH_SHORTCUT": str(shortcut),
+        "MAILBENCH_TARGET": str(python),
+        "MAILBENCH_FOLDER": str(Path.home() if installed else package.parent),
+        "MAILBENCH_ICON": str(package / "resources" / "mailbench.ico"),
+    }
+    powershell = (Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                  / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_SCRIPT],
+            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        error = result.stderr.strip() if result.returncode or not shortcut.exists() else None
+    except (OSError, subprocess.SubprocessError) as e:
+        error = str(e)
+    if error is not None:
+        log.warning("Shortcut not created: %s", error or "It's missing")
+        print(f"Failed to create the shortcut: {error}")
         return False
+
+    _remove_files(*_old_windows_launchers())
+    print(f"Created shortcut: {shortcut}")
+    return True
+
+
+def _old_windows_launchers() -> list:
+    """Get the files that earlier versions created."""
+    return [_windows_folder("Programs") / "Mailbench.bat", _windows_folder("Desktop") / "Mailbench.bat"]
+
+
+def _remove_files(*paths) -> bool:
+    """Remove the files that exist. Returns whether there were any."""
+    removed = False
+    for path in paths:
+        if path.exists():
+            path.unlink()
+            print(f"Removed: {path}")
+            removed = True
+    return removed
 
 
 def create_launcher():
@@ -232,25 +275,8 @@ def remove_launcher():
             return False
 
     elif system == "windows":
-        start_menu = os.path.join(
-            os.environ.get("APPDATA", ""),
-            "Microsoft", "Windows", "Start Menu", "Programs", "Mailbench.bat"
-        )
-        desktop = os.path.expanduser("~/Desktop/Mailbench.bat")
-
-        removed = False
-        if os.path.exists(start_menu):
-            os.remove(start_menu)
-            print(f"Removed: {start_menu}")
-            removed = True
-        if os.path.exists(desktop):
-            os.remove(desktop)
-            print(f"Removed: {desktop}")
-            removed = True
-
-        if not removed:
-            print("No Windows launcher found.")
-        return removed
+        return _remove_files(_windows_folder("Programs") / "Mailbench.lnk", _windows_folder("Desktop") / "Mailbench.lnk",
+                             *_old_windows_launchers())
 
     else:
         print(f"Unsupported operating system: {system}")

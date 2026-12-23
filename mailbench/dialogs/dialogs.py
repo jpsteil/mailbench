@@ -1,6 +1,7 @@
 """Qt dialogs for account management and settings."""
 
 import os
+import sys
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QListWidget, QGroupBox, QCheckBox, QSpinBox, QFileDialog,
@@ -452,11 +453,14 @@ class SettingsDialog(QDialog):
 
     def _install_launcher(self):
         """Install desktop launcher."""
-        from mailbench.launcher import create_launcher
+        from mailbench.launcher import create_launcher, uses_desktop
         if create_launcher():
-            QMessageBox.information(self, "Success", "Desktop launcher installed")
+            text = "Desktop launcher installed"
+            if sys.platform == "win32":
+                text = f"Mailbench is {'on the desktop' if uses_desktop() else 'in the Start menu'} now."
+            QMessageBox.information(self, "Success", text)
         else:
-            QMessageBox.warning(self, "Error", "Failed to install launcher")
+            QMessageBox.warning(self, "Error", "Failed to install launcher. Help > Show Log File has the reason.")
 
     def _remove_launcher(self):
         """Remove desktop launcher."""

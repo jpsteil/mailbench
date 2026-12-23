@@ -2,6 +2,7 @@
 # set_dark() defines the color names, which the linter can't see
 # ruff: noqa: F821
 
+import sys
 import zlib
 from pathlib import Path
 
@@ -92,9 +93,30 @@ def palette() -> QPalette:
     return result
 
 
+def _windows_menus() -> str:
+    """Get the style of menus on Windows, which otherwise takes their text color from Windows' own theme."""
+    if sys.platform != "win32":
+        return ""
+    return f"""
+        QMenuBar {{ color: {TEXT}; }}
+        QMenuBar::item {{ background: transparent; color: {TEXT}; padding: 4px 8px; border-radius: 4px; }}
+        QMenuBar::item:selected, QMenuBar::item:pressed {{ background: {ACCENT_PALE}; }}
+        QMenu {{ background: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px; }}
+        QMenu::item {{ background: transparent; color: {TEXT}; padding: 5px 24px 5px 30px; border-radius: 4px; }}
+        QMenu::item:selected {{ background: {ACCENT_PALE}; }}
+        QMenu::item:disabled {{ background: transparent; color: {DISABLED}; }}
+        QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 6px; }}
+        QMenu::icon {{ left: 8px; }}
+        QMenu::indicator {{
+            left: 8px; width: 12px; height: 12px; border: 1px solid {CHECK_BORDER}; border-radius: 4px;
+        }}
+        QMenu::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{_CHECK_MARK}"); }}
+    """
+
+
 def stylesheet() -> str:
     """Get the style sheet for a main window. Its dialogs inherit it."""
-    return f"""
+    return _windows_menus() + f"""
         #sidePanel {{ background: {PANEL}; }}
         #contentPanel {{ background: {SURFACE}; }}
         #sidePanel QListWidget {{ background: {PANEL}; }}
