@@ -1171,8 +1171,18 @@ class ComposeWidget(QWidget):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Select files to attach", self._default_attach_dir
         )
+        self._read_files(files)
+
+    def attach_files(self, files):
+        """Attach the files that another program wants to email, without counting it as a change."""
+        self._read_files(files)
+        self._initial_state = self._get_current_state()
+
+    def _read_files(self, files):
         for filepath in files:
             try:
+                if not os.path.isfile(filepath):  # Reading a device could take forever
+                    raise ValueError("It's a folder" if os.path.isdir(filepath) else "There is no such file")
                 with open(filepath, 'rb') as f:
                     content = f.read()
                 name = os.path.basename(filepath)

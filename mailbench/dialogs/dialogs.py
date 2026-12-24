@@ -465,7 +465,12 @@ class SettingsDialog(QDialog):
         if create_launcher():
             text = "Desktop launcher installed"
             if sys.platform == "win32":
-                text = f"Mailbench is {'on the desktop' if uses_desktop() else 'in the Start menu'} now."
+                text = ("Mailbench is on the desktop now. Drop files on it to email them." if uses_desktop() else
+                        "Mailbench is in the Start menu now. To email files, right-click them and choose "
+                        "Send to > Mailbench.")
+            elif sys.platform == "darwin":
+                text += (". To email files, right-click them in the Finder and choose "
+                         "Quick Actions > Email with Mailbench.")
             QMessageBox.information(self, "Success", text)
         else:
             QMessageBox.warning(self, "Error", "Failed to install launcher. Help > Show Log File has the reason.")

@@ -59,7 +59,7 @@ def main():
         elif arg in ("--help", "-h"):
             print("Mailbench - Python Email Client for Kerio Connect")
             print()
-            print("Usage: mailbench [options] [mailto:address]")
+            print("Usage: mailbench [options] [mailto:address] [files to email]")
             print()
             print("Options:")
             print("  --install-launcher   Create a desktop launcher for this OS")

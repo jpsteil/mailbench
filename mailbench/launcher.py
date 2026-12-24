@@ -3,6 +3,8 @@
 import logging
 import os
 import platform
+import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -175,9 +177,75 @@ exec {exec_path}
     with open(plist_file, "w") as f:
         f.write(plist_content)
 
+    create_quick_action()
     print(f"Created macOS application: ~/Applications/Mailbench.app")
     print("You can drag it to your Dock or find it in ~/Applications.")
     return True
+
+
+def _quick_action_path() -> Path:
+    return Path.home() / "Library" / "Services" / "Email with Mailbench.workflow"
+
+
+def create_quick_action():
+    """Add 'Email with Mailbench' to the menu of files in the Finder on macOS, like Automator does."""
+    mailbench = shutil.which("mailbench")
+    command = shlex.quote(mailbench) if mailbench else f"{shlex.quote(sys.executable)} -m mailbench"
+    strings = {"Container": "List", "Optional": True, "Types": ["com.apple.cocoa.string"]}
+    action = {
+        "AMAccepts": strings,
+        "AMActionVersion": "2.0.3",
+        "AMApplication": ["Automator"],
+        "AMParameterProperties": {name: {} for name in (
+            "COMMAND_STRING", "CheckedForUserDefaultShell", "inputMethod", "shell", "source")},
+        "AMProvides": {"Container": "List", "Types": ["com.apple.cocoa.string"]},
+        "ActionBundlePath": "/System/Library/Automator/Run Shell Script.action",
+        "ActionName": "Run Shell Script",
+        "ActionParameters": {
+            # In the background, as the menu waits for the command
+            "COMMAND_STRING": f'{command} "$@" >/dev/null 2>&1 &',
+            "CheckedForUserDefaultShell": True,
+            "inputMethod": 1,  # The files are arguments
+            "shell": "/bin/bash",
+            "source": "",
+        },
+        "BundleIdentifier": "com.apple.RunShellScript",
+        "CFBundleVersion": "2.0.3",
+        "CanShowSelectedItemsWhenRun": False,
+        "CanShowWhenRun": True,
+        "Category": ["AMCategoryUtilities"],
+        "Class Name": "RunShellScriptAction",
+        "InputUUID": "6F0B6A53-1F0E-4C57-9E0B-0D6E1B8B7A01",
+        "OutputUUID": "6F0B6A53-1F0E-4C57-9E0B-0D6E1B8B7A02",
+        "UUID": "6F0B6A53-1F0E-4C57-9E0B-0D6E1B8B7A03",
+        "UnlocalizedApplications": ["Automator"],
+    }
+    workflow = {
+        "AMApplicationBuild": "521",
+        "AMApplicationVersion": "2.10",
+        "AMDocumentVersion": "2",
+        "actions": [{"action": action, "isViewVisible": 1}],
+        "connectors": {},
+        "workflowMetaData": {
+            "serviceApplicationBundleID": "com.apple.finder",
+            "serviceInputTypeIdentifier": "com.apple.Automator.fileSystemObject",
+            "serviceOutputTypeIdentifier": "com.apple.Automator.nothing",
+            "serviceProcessesInput": 0,
+            "workflowTypeIdentifier": "com.apple.Automator.servicesMenu",
+        },
+    }
+    info = {"NSServices": [{
+        "NSMenuItem": {"default": "Email with Mailbench"},
+        "NSMessage": "runWorkflowAsService",
+        "NSRequiredContext": {"NSApplicationIdentifier": "com.apple.finder"},
+        "NSSendFileTypes": ["public.item"],
+    }]}
+    contents = _quick_action_path() / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    for name, data in (("Info.plist", info), ("document.wflow", workflow)):
+        with open(contents / name, "wb") as f:
+            plistlib.dump(data, f)
+    print("Right-click files in the Finder and choose Quick Actions > Email with Mailbench to email them.")
 
 
 # The values come from environment variables, so no character in a path needs escaping
@@ -195,7 +263,7 @@ $shortcut.Save()
 
 
 def _windows_folder(name: str) -> Path:
-    """Get the user's 'Programs' (Start menu) or 'Desktop' folder, which can be in another place than usual."""
+    """Get the user's 'Programs' (Start menu), 'Desktop' or 'SendTo' folder, which can be in an unusual place."""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -207,6 +275,8 @@ def _windows_folder(name: str) -> Path:
         pass
     if name == "Desktop":
         return Path.home() / "Desktop"
+    if name == "SendTo":
+        return Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "SendTo"
     return Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
 
@@ -216,8 +286,30 @@ def uses_desktop() -> bool:
 
 
 def create_windows_launcher():
-    """Create a shortcut in the Start menu or on the desktop."""
+    """Create a shortcut in the Start menu or on the desktop, and one in the Send to menu of files."""
     shortcut = _windows_folder("Desktop" if uses_desktop() else "Programs") / "Mailbench.lnk"
+    error = _create_shortcut(shortcut)
+    if error is not None:
+        log.warning("Shortcut not created: %s", error or "It's missing")
+        print(f"Failed to create the shortcut: {error}")
+        return False
+
+    windows_taskbar.mark_shortcut(shortcut)
+    _remove_files(*_old_windows_launchers())
+    print(f"Created shortcut: {shortcut}")
+    if uses_desktop():  # The Send to menu would be hidden as well
+        print("Drop files on it to email them.")
+        return True
+    error = _create_shortcut(_windows_folder("SendTo") / "Mailbench.lnk")
+    if error is not None:
+        log.warning("Send to shortcut not created: %s", error or "It's missing")
+    else:
+        print("Right-click files and choose Send to > Mailbench to email them.")
+    return True
+
+
+def _create_shortcut(shortcut: Path):
+    """Create a shortcut to Mailbench. Windows adds the files that are dropped on it. Returns the error, if any."""
     # pythonw doesn't open a console window
     python = Path(sys.executable).with_name("pythonw.exe")
     if not python.exists():
@@ -239,18 +331,9 @@ def create_windows_launcher():
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_SCRIPT],
             env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        error = result.stderr.strip() if result.returncode or not shortcut.exists() else None
+        return result.stderr.strip() if result.returncode or not shortcut.exists() else None
     except (OSError, subprocess.SubprocessError) as e:
-        error = str(e)
-    if error is not None:
-        log.warning("Shortcut not created: %s", error or "It's missing")
-        print(f"Failed to create the shortcut: {error}")
-        return False
-
-    windows_taskbar.mark_shortcut(shortcut)
-    _remove_files(*_old_windows_launchers())
-    print(f"Created shortcut: {shortcut}")
-    return True
+        return str(e)
 
 
 def _old_windows_launchers() -> list:
@@ -310,6 +393,9 @@ def remove_launcher():
         return True
 
     elif system == "darwin":
+        if _quick_action_path().exists():
+            shutil.rmtree(_quick_action_path())
+            print(f"Removed: {_quick_action_path()}")
         app_dir = os.path.expanduser("~/Applications/Mailbench.app")
         if os.path.exists(app_dir):
             shutil.rmtree(app_dir)
@@ -321,7 +407,7 @@ def remove_launcher():
 
     elif system == "windows":
         return _remove_files(_windows_folder("Programs") / "Mailbench.lnk", _windows_folder("Desktop") / "Mailbench.lnk",
-                             *_old_windows_launchers())
+                             _windows_folder("SendTo") / "Mailbench.lnk", *_old_windows_launchers())
 
     else:
         print(f"Unsupported operating system: {system}")

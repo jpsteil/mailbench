@@ -46,7 +46,7 @@ from mailbench.contacts_manager import ContactsManager
 from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
 from mailbench.log import get_log_path, set_up as set_up_log
-from mailbench.mailto import MailtoListener, is_mailto, parse_mailto, send_to_running
+from mailbench.mailto import MailtoListener, needs_confirmation, parse_mailto, request_from_args, send_to_running
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import launcher, theme, windows_taskbar
@@ -1238,8 +1238,8 @@ class MailbenchWindow(QMainWindow):
         self._address_book: list[dict] = []  # For email autocomplete
         self._signatures: dict[int, str] = {}  # account_id -> signature
         self._signatures_loaded: set[int] = set()  # Also has the accounts without one
-        self._pending_mailto: Optional[str] = None  # Opened once connected
-        self._mailto_listener = MailtoListener(self.open_mailto, self)
+        self._pending_request: Optional[tuple[str, list]] = None  # A mailto link and files, opened once connected
+        self._mailto_listener = MailtoListener(self.open_request, self)
         self.offer_default = False  # Whether to ask to be the default mail app once connected
         self._current_folder_id: Optional[str] = None
         self._current_message_id: Optional[str] = None
@@ -2259,7 +2259,7 @@ class MailbenchWindow(QMainWindow):
             if success and signature:
                 self._signatures[account_id] = signature
             self._signatures_loaded.add(account_id)
-            self._open_pending_mailto()
+            self._open_pending_request()
             self._offer_to_be_default()
 
         self.sync_manager.fetch_signature(account_id, callback=on_signature)
@@ -3295,18 +3295,18 @@ class MailbenchWindow(QMainWindow):
         QTimer.singleShot(0, self._compose_widget.focus_first_empty if prefill else self._compose_widget.focus_to_field)
 
     def listen_for_mailto(self):
-        """Open the mailto links that are clicked while Mailbench is running."""
+        """Open the mailto links and files that come while Mailbench is running."""
         self._mailto_listener.start()
 
-    def open_mailto(self, url: str):
-        """Write a message to the address in a mailto link, once connected."""
-        self._pending_mailto = url
+    def open_request(self, url: str, files: list):
+        """Write a message with the contents of a mailto link and with files, once connected."""
+        self._pending_request = (url, files)
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.raise_()
         self.activateWindow()
-        self._open_pending_mailto()
-        if self._pending_mailto:
+        self._open_pending_request()
+        if self._pending_request:
             self._statusbar.showMessage("The new message opens once an account is connected")
 
     def _offer_to_be_default(self):
@@ -3349,16 +3349,30 @@ class MailbenchWindow(QMainWindow):
         box.finished.connect(box.deleteLater)
         box.open()
 
-    def _open_pending_mailto(self):
+    def _open_pending_request(self):
         # The signature is part of the message, so wait for it
-        if not self._pending_mailto or not self.connected_accounts & self._signatures_loaded:
+        if not self._pending_request or not self.connected_accounts & self._signatures_loaded:
             return
-        prefill = parse_mailto(self._pending_mailto)
-        self._pending_mailto = None
+        url, files = self._pending_request
+        self._pending_request = None
+        prefill = parse_mailto(url or "mailto:")
+        if not needs_confirmation(prefill) or self._confirm_link_files(prefill["files"]):
+            files = files + prefill["files"]
         if self._current_module != 'mail':
             self._module_switcher.set_module('mail')
             self._on_module_selected('mail')
+        previous = self._compose_widget
         self._show_compose(prefill=prefill)
+        if files and self._compose_widget is not previous:  # Otherwise the user kept the previous message
+            self._compose_widget.attach_files(files)
+
+    def _confirm_link_files(self, files: list) -> bool:
+        """Ask before attaching the files in a link, as it could be from a website that wants to get them."""
+        button = QMessageBox.StandardButton
+        return QMessageBox.question(
+            self, "Attach Files", "The link you opened wants to attach these files from your computer:\n\n"
+            + "\n".join(files) + "\n\nOnly attach them if you expected this. Attach them?",
+            button.Yes | button.No, button.No) == button.Yes
 
     def _on_compose_done(self):
         """Handle compose completed (sent or cancelled)."""
@@ -4211,9 +4225,9 @@ def main():
     app.setApplicationName("Mailbench")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Mailbench")
-    mailto = next((arg for arg in sys.argv[1:] if is_mailto(arg)), None)
-    if mailto and send_to_running(mailto):
-        log.info("The link is opened by the Mailbench that is already running")
+    request = request_from_args(sys.argv[1:])
+    if request and send_to_running(request):
+        log.info("The link or files are opened by the Mailbench that is already running")
         return
     if sys.platform == "win32":
         windows_taskbar.set_up(app)
@@ -4225,8 +4239,8 @@ def main():
     window.show()
     window.listen_for_mailto()
     window.offer_default = True
-    if mailto:
-        window.open_mailto(mailto)
+    if request:
+        window.open_request(**request)
 
     sys.exit(app.exec())
 
