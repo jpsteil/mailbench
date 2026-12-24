@@ -1,0 +1,32 @@
+name: macOS tests
+
+# Apart from the other tests, as a release waits for those, and GitHub often has no Mac available
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QTWEBENGINE_DISABLE_SANDBOX: '1'
+      QTWEBENGINE_CHROMIUM_FLAGS: --disable-gpu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Mailbench
+        run: pip install .
+
+      - name: Run the tests of what differs on macOS
+        run: python -m unittest tests.test_launcher tests.test_mailto
