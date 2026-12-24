@@ -103,7 +103,7 @@ def _run_quietly(*command) -> str:
 
 def can_be_default() -> bool:
     """Check if Mailbench can become the default mail app on this OS."""
-    return platform.system() == "Linux"
+    return platform.system() == "Linux" and shutil.which("xdg-mime") is not None
 
 
 def is_default() -> bool:

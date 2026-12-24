@@ -59,7 +59,7 @@ mailbench
 
 On first run, go to **Accounts > Add Account** to configure your Kerio Connect server.
 
-On Linux, **Settings > Default mail app** (or `mailbench --set-default`) makes email links open in Mailbench.
+On Linux, Mailbench asks to be the default mail app, so email links open in it. **Settings > Default mail app** or `mailbench --set-default` does the same.
 
 The status bar displays a permanent zoom indicator showing the current preview zoom level.
 

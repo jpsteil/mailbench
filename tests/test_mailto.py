@@ -5,10 +5,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
 from PySide6.QtNetwork import QLocalSocket
+from PySide6.QtWidgets import QApplication
 
 from mailbench import launcher, mailto
 from mailbench.mailto import MailtoListener, parse_mailto, send_to_running
@@ -130,6 +132,59 @@ class OpenTests(WindowTestCase):
         self.assertEqual(self.window._current_module, "mail")
         self.assertEqual(self.window._compose_widget.to_edit.text(), "a@x.com")
         self.assertIsNone(self.window._pending_mailto)
+
+
+class OfferTests(WindowTestCase):
+    def setUp(self):
+        super().setUp()
+        self.is_default = False
+        self.made_default = []
+        for patcher in (mock.patch.object(launcher, "can_be_default", lambda: True),
+                        mock.patch.object(launcher, "is_default", lambda: self.is_default),
+                        mock.patch.object(launcher, "make_default", lambda: self.made_default.append(1) or True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def offer(self):
+        """Offer it like at a start. Returns the popup, if any."""
+        self.window.offer_default = True
+        self.window._offer_to_be_default()
+        return QApplication.activeModalWidget()
+
+    def answer(self, text):
+        box = self.offer()
+        next(button for button in box.buttons() if button.text() == text).click()
+        spin(0.05)
+        self.assertIsNone(QApplication.activeModalWidget())
+
+    def test_yes(self):
+        self.answer("Use Mailbench")
+        self.assertEqual(self.made_default, [1])
+
+    def test_later(self):
+        self.answer("Ask Me Later")
+        self.assertIsNone(self.offer())
+        self.window.db.set_setting("ask_default_after", date.today().isoformat())
+        self.offer().reject()  # Like Escape or closing it
+        spin(0.05)
+        self.assertIsNone(self.offer())
+        self.assertNotEqual(self.window.db.get_setting("ask_default_after"), "never")
+        self.assertEqual(self.made_default, [])
+
+    def test_never(self):
+        self.answer("Don't Ask Again")
+        self.assertEqual(self.window.db.get_setting("ask_default_after"), "never")
+        self.assertIsNone(self.offer())
+        self.assertEqual(self.made_default, [])
+
+    def test_not_asked(self):
+        self.window._offer_to_be_default()  # Not started by the user
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.is_default = True
+        self.assertIsNone(self.offer())
+        self.is_default = False
+        self.window._show_compose()
+        self.assertIsNone(self.offer())
 
 
 class DefaultAppTests(unittest.TestCase):

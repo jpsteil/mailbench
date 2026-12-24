@@ -49,7 +49,7 @@ from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.mailto import MailtoListener, is_mailto, parse_mailto, send_to_running
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
-from mailbench import theme, windows_taskbar
+from mailbench import launcher, theme, windows_taskbar
 from mailbench.dialogs.headers_dialog import HeadersDialog
 from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
@@ -1197,6 +1197,7 @@ class MailbenchWindow(QMainWindow):
     _invoke_callback = Signal(object)
 
     WIDE_WINDOW = 1600  # From this width, the module icons have their own strip
+    ASK_DEFAULT_DAYS = 7  # Before asking again to be the default mail app
 
     def __init__(self):
         super().__init__()
@@ -1239,6 +1240,7 @@ class MailbenchWindow(QMainWindow):
         self._signatures_loaded: set[int] = set()  # Also has the accounts without one
         self._pending_mailto: Optional[str] = None  # Opened once connected
         self._mailto_listener = MailtoListener(self.open_mailto, self)
+        self.offer_default = False  # Whether to ask to be the default mail app once connected
         self._current_folder_id: Optional[str] = None
         self._current_message_id: Optional[str] = None
         self._messages_by_id: dict[str, dict] = {}
@@ -2258,6 +2260,7 @@ class MailbenchWindow(QMainWindow):
                 self._signatures[account_id] = signature
             self._signatures_loaded.add(account_id)
             self._open_pending_mailto()
+            self._offer_to_be_default()
 
         self.sync_manager.fetch_signature(account_id, callback=on_signature)
 
@@ -3306,6 +3309,46 @@ class MailbenchWindow(QMainWindow):
         if self._pending_mailto:
             self._statusbar.showMessage("The new message opens once an account is connected")
 
+    def _offer_to_be_default(self):
+        """Ask to become the default mail app, unless the user is writing or doesn't want to be asked now."""
+        if not self.offer_default or self._compose_widget or QApplication.activeModalWidget():
+            return
+        self.offer_default = False  # Once per start is enough
+        today = date.today().isoformat()
+        ask_after = self.db.get_setting("ask_default_after", "")  # A date, or "never"
+        if ask_after == "never" or ask_after > today or not launcher.can_be_default() or launcher.is_default():
+            return
+
+        box = QMessageBox(QMessageBox.Icon.Question, "Default Mail App",
+                          "Use Mailbench as your default mail app?", parent=self)
+        box.setInformativeText("Email links in your browser and other apps will open in Mailbench. "
+                               "You can also do this later in Settings.")
+        use = theme.make_primary(QPushButton("Use Mailbench"))  # Before adding it, to make room for the bold text
+        box.addButton(use, QMessageBox.ButtonRole.AcceptRole)
+        later = box.addButton("Ask Me Later", QMessageBox.ButtonRole.RejectRole)
+        never = box.addButton("Don't Ask Again", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(use)
+        box.setEscapeButton(later)
+
+        def on_answer():
+            clicked = box.clickedButton()
+            if clicked is never:
+                self.db.set_setting("ask_default_after", "never")
+                return
+            # Also after a yes, as another app can become the default later
+            again = date.today() + timedelta(days=self.ASK_DEFAULT_DAYS)
+            self.db.set_setting("ask_default_after", again.isoformat())
+            if clicked is use:
+                if launcher.make_default():
+                    self._statusbar.showMessage("Mailbench is the default mail app now")
+                else:
+                    QMessageBox.warning(self, "Error", "Mailbench couldn't be made the default mail app. "
+                                                       "Help > Show Log File has the reason.")
+
+        box.finished.connect(on_answer)
+        box.finished.connect(box.deleteLater)
+        box.open()
+
     def _open_pending_mailto(self):
         # The signature is part of the message, so wait for it
         if not self._pending_mailto or not self.connected_accounts & self._signatures_loaded:
@@ -4181,6 +4224,7 @@ def main():
     window = MailbenchWindow()
     window.show()
     window.listen_for_mailto()
+    window.offer_default = True
     if mailto:
         window.open_mailto(mailto)
 
