@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu, QWidget
 from mailbench import app as app_module
 from mailbench import theme
 from mailbench.app import MessageListModel, day_heading, display_html
-from mailbench.kerio_client import SyncManager
+from mailbench.kerio_client import KerioError, SyncManager
 from mailbench.quoted_text import fold_quotes, text_to_html
 from mailbench.views.contact_detail import MultiValueEditor
 from mailbench.views.widgets import COUNT_ROLE, ICON_ROLE
@@ -534,6 +534,53 @@ class MailViewTests(WindowTestCase):
         self.assertEqual([model.index(row, 0).data() for row in range(model.rowCount())],
                          ["Eve Kling <kling@x.com>", "Derick Kling <derick@x.com>"])
         self.window._compose_widget._closing = True
+
+    def test_company_addresses_are_suggested(self):
+        def contact(name, *addresses):
+            return {"commonName": name, "emailAddresses": [{"address": address} for address in addresses]}
+
+        def call(method, params=None):
+            if method == "Folders.getPublic":
+                return {"list": [{"id": "r", "name": "Resources", "type": "FContact", "subType": "FSubGalResources"},
+                                 {"id": "g", "name": "Contacts", "type": "FContact", "subType": "FSubGalContacts"}]}
+            if method == "Contacts.get":
+                self.assertEqual(params["folderIds"], ["g"])
+                return {"list": [contact("techstaff", "techstaff@x.com"), contact("Sales", "sales@x.com", "deals@x.com"),
+                                 contact("No address")]}
+            return {}
+
+        account_id = self.window._current_account_id
+        session = mock.Mock(call=call)
+        session.config.email = "me@x.com"
+        self.window.kerio_pool._sessions[account_id] = session
+        self.window._load_address_book(account_id)
+        wait(lambda: self.window._address_book)
+        field, popup, press = self.address_field()
+        self.window._compose_widget.set_address_book(self.window._address_book)
+        press(*"techst", Qt.Key.Key_Return)
+        self.assertEqual(field.text(), "techstaff <techstaff@x.com>, ")
+        self.assertEqual([entry["email"] for entry in self.window._address_book],
+                         ["techstaff@x.com", "sales@x.com", "deals@x.com"])
+        self.window._compose_widget._closing = True
+
+    def test_other_addresses_load_without_company_ones(self):
+        def call(method, params=None):
+            if method == "Folders.getPublic":
+                raise KerioError("Method not found")
+            if method == "Folders.get":
+                return {"list": [{"id": "c", "name": "Contacts", "type": "FContact"}]}
+            if method == "Contacts.get":
+                return {"list": [{"commonName": "Ann", "emailAddresses": [{"address": "ann@x.com"}]}]}
+            return {}
+
+        account_id = self.window._current_account_id
+        session = mock.Mock(call=call)
+        session.config.email = "me@x.com"
+        self.window.kerio_pool._sessions[account_id] = session
+        with self.assertLogs("mailbench.app", "WARNING") as logs:
+            self.window._load_address_book(account_id)
+            wait(lambda: self.window._address_book and logs.output)
+        self.assertEqual([entry["email"] for entry in self.window._address_book], ["ann@x.com"])
 
     def test_suggestions_close_with_the_window(self):
         field, popup, press = self.address_field()

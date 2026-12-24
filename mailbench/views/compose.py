@@ -451,16 +451,18 @@ class AddressLineEdit(QLineEdit):
 
     def set_address_book(self, addresses):
         """Set the address book for autocompletion."""
-        # Sort: users (QLF) first, then contacts, then recent
+        # Sort: users (QLF) the user wrote to first, then the rest of the company, then contacts, then recent
         sorted_addrs = []
         for addr in addresses:
             addr_type = addr.get('type', '')
             if addr_type == 'user':
                 priority = 0
-            elif addr_type == 'contact':
+            elif addr_type == 'company':
                 priority = 1
-            else:
+            elif addr_type == 'contact':
                 priority = 2
+            else:
+                priority = 3
             sorted_addrs.append((priority, addr))
 
         sorted_addrs.sort(key=lambda x: (x[0], (x[1].get('name') or '').lower()))

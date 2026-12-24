@@ -1488,6 +1488,23 @@ class SyncManager:
 
         self.executor.submit(do_fetch)
 
+    def fetch_company_addresses(self, account_id: int, callback: Callable):
+        """Fetch the addresses in the server's Global Address List, which has the coworkers and groups.
+
+        Principals.get lists the groups too, but without their addresses.
+        """
+        def work(session):
+            folder_ids = [f["id"] for f in session.call("Folders.getPublic").get("list") or []
+                          if f.get("subType") == "FSubGalContacts"]
+            if not folder_ids:
+                return []
+            result = session.call("Contacts.get", {"folderIds": folder_ids, "query": {"start": 0, "limit": -1}})
+            return [{"name": contact.get("commonName") or "", "email": address["address"], "type": "company"}
+                    for contact in result.get("list") or []
+                    for address in contact.get("emailAddresses") or [] if address.get("address")]
+
+        self._run_call(account_id, callback, work, has_result=True)
+
     def fetch_signature(self, account_id: int, callback: Optional[Callable] = None):
         """Fetch user's email signature."""
         def do_fetch():

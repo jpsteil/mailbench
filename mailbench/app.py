@@ -2218,7 +2218,7 @@ class MailbenchWindow(QMainWindow):
                 self._full_sync_timer.start()
 
     def _load_address_book(self, account_id: int):
-        """Load contacts and users for email autocomplete."""
+        """Load contacts, users and the company's addresses, like groups, for email autocomplete."""
         self._address_book = []
 
         def on_users(success, error, users):
@@ -2229,6 +2229,12 @@ class MailbenchWindow(QMainWindow):
                         'email': u.get('email', ''),
                         'type': 'user'
                     })
+
+        def on_company(success, error, addresses):
+            if success:
+                self._address_book.extend(addresses)
+            else:
+                log.warning("Company addresses not loaded: %s", error)
 
         def on_contacts(success, error, contacts):
             if success and contacts:
@@ -2252,6 +2258,7 @@ class MailbenchWindow(QMainWindow):
                     })
 
         self.sync_manager.fetch_users(account_id, callback=on_users)
+        self.sync_manager.fetch_company_addresses(account_id, callback=on_company)
         self.sync_manager.fetch_contacts(account_id, callback=on_contacts)
 
     def _load_signature(self, account_id: int):
