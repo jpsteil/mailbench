@@ -1,9 +1,12 @@
-"""Tests for the shortcut on Windows. Nothing outside of a temporary folder is changed."""
+"""Tests for the shortcuts on Windows and the Quick Action on macOS. Nothing outside of a temporary folder is changed."""
 
 import ctypes
+import os
+import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,7 +25,7 @@ class WindowsShortcutTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.marked = []
         self.folder = Path(folder.name) / "Jörg O'Neil & Co"
-        for name in ("Programs", "Desktop", "Scripts"):
+        for name in ("Programs", "Desktop", "SendTo", "Scripts"):
             (self.folder / name).mkdir(parents=True)
         for name in ("python.exe", "pythonw.exe"):
             (self.folder / "Scripts" / name).touch()
@@ -52,7 +55,8 @@ class WindowsShortcutTests(unittest.TestCase):
         old = self.folder / "Programs" / "Mailbench.bat"
         old.touch()
         self.assertTrue(self.create())
-        (command, env), = self.calls
+        (command, env), (_, send_to) = self.calls
+        self.assertEqual(send_to["MAILBENCH_SHORTCUT"], str(self.folder / "SendTo" / "Mailbench.lnk"))
         self.assertEqual(env["MAILBENCH_TARGET"], str(self.folder / "Scripts" / "pythonw.exe"))
         self.assertTrue(Path(env["MAILBENCH_ICON"]).is_file())
         self.assertNotIn("Neil", " ".join(command))
@@ -60,6 +64,7 @@ class WindowsShortcutTests(unittest.TestCase):
         self.assertEqual(self.marked, [str(self.folder / "Programs" / "Mailbench.lnk")])
         self.assertTrue(launcher.remove_launcher())
         self.assertFalse((self.folder / "Programs" / "Mailbench.lnk").exists())
+        self.assertFalse((self.folder / "SendTo" / "Mailbench.lnk").exists())
         self.assertFalse(launcher.remove_launcher())
 
     def test_failure_is_logged(self):
@@ -71,6 +76,7 @@ class WindowsShortcutTests(unittest.TestCase):
         with mock.patch.object(sys, "base_prefix", r"C:\Program Files\WindowsApps\PythonSoftwareFoundation"):
             self.assertTrue(self.create())
         self.assertTrue((self.folder / "Desktop" / "Mailbench.lnk").exists())
+        self.assertFalse((self.folder / "SendTo" / "Mailbench.lnk").exists())
 
 
 class TaskbarTests(unittest.TestCase):
@@ -93,6 +99,45 @@ class TaskbarTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(windows_taskbar._PropertyValue), 8 + 2 * ctypes.sizeof(ctypes.c_void_p))
 
 
+class QuickActionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="O'Neil & Co ")
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.mailbench = self.home / "mailbench"
+        for patcher in (mock.patch.dict(os.environ, {"HOME": folder.name, "USERPROFILE": folder.name}),
+                        mock.patch("platform.system", lambda: "Darwin"), mock.patch("builtins.print"),
+                        mock.patch.object(launcher.shutil, "which", lambda name: str(self.mailbench))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.workflow = self.home / "Library" / "Services" / "Email with Mailbench.workflow"
+
+    def test_create_and_remove(self):
+        self.assertTrue(launcher.create_launcher())
+        info = plistlib.loads((self.workflow / "Contents" / "Info.plist").read_bytes())
+        self.assertEqual(info["NSServices"][0]["NSMenuItem"]["default"], "Email with Mailbench")
+        self.assertTrue(launcher.remove_launcher())
+        self.assertFalse(self.workflow.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Needs macOS")
+    def test_run(self):
+        """Let Automator run it, with a script instead of Mailbench that writes down the files."""
+        log = self.home / "log"
+        self.mailbench.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$(dirname "$0")/log"\n')
+        self.mailbench.chmod(0o755)
+        launcher.create_launcher()
+        file = self.home / "a & b's.txt"
+        file.touch()
+        result = subprocess.run(["automator", "-i", str(file), str(self.workflow)],
+                                capture_output=True, text=True, timeout=60)
+        for _ in range(50):
+            if log.exists() and log.read_text():
+                break
+            time.sleep(0.1)
+        self.assertTrue(log.exists(), result)
+        self.assertEqual(log.read_text(), f"{file}\n")
+
+
 @unittest.skipUnless(sys.platform == "win32", "Needs Windows")
 class RealShortcutTests(unittest.TestCase):
     def test_real_shortcut(self):
@@ -102,6 +147,7 @@ class RealShortcutTests(unittest.TestCase):
             shortcut = Path(folder) / "Mailbench.lnk"
             windows_taskbar._set_app_id(str(shortcut))
             content = shortcut.read_bytes()
+            self.assertTrue((Path(folder) / "Mailbench.lnk").exists())
             for text in (windows_taskbar.APP_ID, "-m mailbench", "mailbench.ico"):
                 self.assertIn(text.encode("utf-16-le"), content)
 

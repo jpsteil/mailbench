@@ -1,13 +1,14 @@
-"""Opening mailto: links from other programs."""
+"""Opening mailto: links and emailing files from other programs."""
 
 import json
 import logging
 import os
+import re
 import sys
 from typing import Callable, Optional
 from urllib.parse import unquote
 
-from PySide6.QtCore import QObject, QStandardPaths
+from PySide6.QtCore import QObject, QStandardPaths, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 log = logging.getLogger(__name__)
@@ -21,14 +22,19 @@ def is_mailto(text: str) -> bool:
 
 
 def parse_mailto(url: str) -> dict:
-    """Get the to, cc, bcc, subject and body of a mailto: link.
+    """Get the to, cc, bcc, subject, body and files of a mailto: link. Everything else in it is ignored.
 
-    Everything else in it is ignored. In particular, a link must not be able to attach files.
+    File managers on Linux use links to email files, but a website can do that too. So don't attach
+    the files without asking if needs_confirmation() is true.
     """
+    url, files = _split_portal_files(url)
     address, _, query = url[7:].partition("#")[0].partition("?")
     fields = {"to": [unquote(address)], "cc": [], "bcc": [], "subject": [], "body": []}
     for part in query.split("&"):
         name, _, value = part.partition("=")
+        if unquote(name).lower() == "attach":
+            files.append(_local_path(value))
+            continue
         # A plus sign is a plus sign here, unlike in web forms
         fields.get(unquote(name).lower(), []).append(unquote(value))
 
@@ -40,7 +46,36 @@ def parse_mailto(url: str) -> dict:
             separator = " " if name == "subject" else ", "
             # On one line, so nothing can add headers
             result[name] = separator.join(filter(None, (" ".join(value.split()) for value in values)))
+    result["files"] = [path for path in files if path]
     return result
+
+
+def _split_portal_files(url: str) -> tuple[str, list]:
+    """Split off the files that xdg-desktop-portal-gtk adds at the end, without encoding them.
+
+    Their names can have any character, like & and #, so each one lasts until the next file.
+    """
+    url, *files = re.split(r"[?&]attachment=(?=/)", url)
+    return url, [path if os.path.exists(path) else unquote(path) for path in files if not path.startswith("//")]
+
+
+def _local_path(value: str) -> str:
+    """Get the path of a file: URL or an encoded path. Returns nothing for files on another computer."""
+    value = value.strip('"')
+    path = QUrl(value).toLocalFile() if value[:5].lower() == "file:" else unquote(value)
+    return path if os.path.isabs(path) and not path.startswith(("//", "\\\\")) else ""
+
+
+def needs_confirmation(fields: dict) -> bool:
+    """Check if a link with files could be from a website. File managers leave everything else empty."""
+    return bool(fields["files"]) and any(value for name, value in fields.items() if name != "files")
+
+
+def request_from_args(args: list) -> Optional[dict]:
+    """Get the link or the files to email from the command line, if any."""
+    url = next((arg for arg in args if is_mailto(arg)), "")
+    files = [os.path.abspath(arg) for arg in args if not is_mailto(arg) and os.path.exists(arg)]
+    return {"url": url, "files": files} if url or files else None
 
 
 def _socket_name() -> str:
@@ -50,25 +85,25 @@ def _socket_name() -> str:
     return f"mailbench-{os.environ.get('USERNAME') or os.environ.get('USER') or 'user'}"
 
 
-def send_to_running(url: str) -> bool:
-    """Let the Mailbench that is already running open the link. Returns False if there is none."""
+def send_to_running(request: dict) -> bool:
+    """Let the Mailbench that is already running open the link or files. Returns False if there is none."""
     socket = QLocalSocket()
     socket.connectToServer(_socket_name())
     if not socket.waitForConnected(_TIMEOUT_MS):
         return False
     # The token allows the other process to bring its window to the front on Wayland
-    request = {"url": url, "token": os.environ.get("XDG_ACTIVATION_TOKEN", "")}
+    request = {**request, "token": os.environ.get("XDG_ACTIVATION_TOKEN", "")}
     socket.write(json.dumps(request).encode() + b"\n")
     return socket.waitForReadyRead(_TIMEOUT_MS) and bytes(socket.readAll()).startswith(b"ok")
 
 
 class MailtoListener(QObject):
-    """Receives the links that send_to_running() sends."""
+    """Receives the links and files that send_to_running() sends."""
 
-    def __init__(self, on_url: Callable[[str], None], parent: Optional[QObject] = None):
+    def __init__(self, on_request: Callable[[str, list], None], parent: Optional[QObject] = None):
         super().__init__(parent)
-        self._on_url = on_url
-        self._sockets = []  # That didn't send their link yet
+        self._on_request = on_request
+        self._sockets = []  # That didn't send their request yet
         self._server = QLocalServer(self)
         self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self._server.newConnection.connect(self._on_connection)
@@ -115,13 +150,16 @@ class MailtoListener(QObject):
         try:
             request = json.loads(bytes(socket.readLine()))
             url, token = str(request["url"]), str(request.get("token") or "")
+            files = [str(path) for path in request.get("files") or []]
         except (ValueError, TypeError, KeyError, AttributeError):
             socket.abort()
             return
         socket.write(b"ok\n")
         socket.flush()
         if not is_mailto(url):
+            url = ""
+        if not url and not files:
             return
         if token:
             os.environ["XDG_ACTIVATION_TOKEN"] = token  # Qt uses it when activating the window
-        self._on_url(url)
+        self._on_request(url, files)

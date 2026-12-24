@@ -61,6 +61,14 @@ On first run, go to **Accounts > Add Account** to configure your Kerio Connect s
 
 On Linux, Mailbench asks to be the default mail app, so email links open in it. **Settings > Default mail app** or `mailbench --set-default` does the same.
 
+To email files, right-click them and choose:
+
+- **Linux** - *Email...*, once Mailbench is the default mail app
+- **Windows** - *Send to > Mailbench*, after **Settings > App launcher > Install**
+- **macOS** - *Quick Actions > Email with Mailbench*, after **Settings > App launcher > Install**
+
+Or run `mailbench report.pdf photo.jpg`.
+
 The status bar displays a permanent zoom indicator showing the current preview zoom level.
 
 If something goes wrong, **Help > Show Log File** has the details. It never contains passwords or email texts.
