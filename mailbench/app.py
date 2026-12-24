@@ -46,6 +46,7 @@ from mailbench.contacts_manager import ContactsManager
 from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
 from mailbench.log import get_log_path, set_up as set_up_log
+from mailbench.mailto import MailtoListener, is_mailto, parse_mailto, send_to_running
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import theme, windows_taskbar
@@ -1235,6 +1236,9 @@ class MailbenchWindow(QMainWindow):
         self._current_account_id: Optional[int] = None
         self._address_book: list[dict] = []  # For email autocomplete
         self._signatures: dict[int, str] = {}  # account_id -> signature
+        self._signatures_loaded: set[int] = set()  # Also has the accounts without one
+        self._pending_mailto: Optional[str] = None  # Opened once connected
+        self._mailto_listener = MailtoListener(self.open_mailto, self)
         self._current_folder_id: Optional[str] = None
         self._current_message_id: Optional[str] = None
         self._messages_by_id: dict[str, dict] = {}
@@ -2252,6 +2256,8 @@ class MailbenchWindow(QMainWindow):
         def on_signature(success, error, signature):
             if success and signature:
                 self._signatures[account_id] = signature
+            self._signatures_loaded.add(account_id)
+            self._open_pending_mailto()
 
         self.sync_manager.fetch_signature(account_id, callback=on_signature)
 
@@ -3243,7 +3249,7 @@ class MailbenchWindow(QMainWindow):
 
     # ==================== Compose (Inline) ====================
 
-    def _show_compose(self, reply_to=None, forward=None, initial_to=None, draft=None):
+    def _show_compose(self, reply_to=None, forward=None, initial_to=None, draft=None, prefill=None):
         """Show the compose widget inline, replacing the preview pane."""
         from mailbench.views.compose import ComposeWidget
 
@@ -3257,12 +3263,13 @@ class MailbenchWindow(QMainWindow):
             self._compose_widget = None
 
         # Get signature from Kerio server (cached on connect)
-        signature = self._signatures.get(self._current_account_id, "") if self._current_account_id else ""
+        account_id = self._current_account_id or next(iter(self.connected_accounts), None)
+        signature = self._signatures.get(account_id, "") if account_id else ""
 
         # Create new compose widget
         self._compose_widget = ComposeWidget(
-            self, self.db, self.sync_manager, self._current_account_id,
-            reply_to=reply_to, forward=forward, draft=draft, signature=signature,
+            self, self.db, self.sync_manager, account_id,
+            reply_to=reply_to, forward=forward, draft=draft, signature=signature, prefill=prefill,
             font_size=self.font_size, zoom=self._preview_zoom,
             default_attach_dir=self._get_default_downloads_dir()
         )
@@ -3282,7 +3289,33 @@ class MailbenchWindow(QMainWindow):
         self._preview_stack.setCurrentWidget(self._compose_widget)
 
         # Focus the appropriate field after widget is shown
-        QTimer.singleShot(0, self._compose_widget.focus_to_field)
+        QTimer.singleShot(0, self._compose_widget.focus_first_empty if prefill else self._compose_widget.focus_to_field)
+
+    def listen_for_mailto(self):
+        """Open the mailto links that are clicked while Mailbench is running."""
+        self._mailto_listener.start()
+
+    def open_mailto(self, url: str):
+        """Write a message to the address in a mailto link, once connected."""
+        self._pending_mailto = url
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+        self._open_pending_mailto()
+        if self._pending_mailto:
+            self._statusbar.showMessage("The new message opens once an account is connected")
+
+    def _open_pending_mailto(self):
+        # The signature is part of the message, so wait for it
+        if not self._pending_mailto or not self.connected_accounts & self._signatures_loaded:
+            return
+        prefill = parse_mailto(self._pending_mailto)
+        self._pending_mailto = None
+        if self._current_module != 'mail':
+            self._module_switcher.set_module('mail')
+            self._on_module_selected('mail')
+        self._show_compose(prefill=prefill)
 
     def _on_compose_done(self):
         """Handle compose completed (sent or cancelled)."""
@@ -3878,6 +3911,7 @@ class MailbenchWindow(QMainWindow):
             return
 
         self._save_geometry()
+        self._mailto_listener.stop()  # So the new process can listen
 
         # Start new process before closing
         if sys.argv[0].endswith('mailbench') or 'mailbench' in sys.argv[0]:
@@ -4091,6 +4125,8 @@ class MailbenchWindow(QMainWindow):
             event.ignore()
             return
 
+        self._mailto_listener.stop()
+
         # Save blocklist data to server before closing
         self.blocklist_manager.save_all()
         self.blocklist_manager.stop_periodic_sync()
@@ -4132,6 +4168,10 @@ def main():
     app.setApplicationName("Mailbench")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Mailbench")
+    mailto = next((arg for arg in sys.argv[1:] if is_mailto(arg)), None)
+    if mailto and send_to_running(mailto):
+        log.info("The link is opened by the Mailbench that is already running")
+        return
     if sys.platform == "win32":
         windows_taskbar.set_up(app)
 
@@ -4140,6 +4180,9 @@ def main():
 
     window = MailbenchWindow()
     window.show()
+    window.listen_for_mailto()
+    if mailto:
+        window.open_mailto(mailto)
 
     sys.exit(app.exec())
 

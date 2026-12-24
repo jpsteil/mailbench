@@ -185,6 +185,8 @@ p {{ margin: 0; padding: 0; }}
                 # Set any pending content
                 self._set_inner_html(self._html_content)
                 self._html_content = ""
+            if self.hasFocus():
+                self.setFocus()
 
         def _run_js(self, script, callback=None):
             """Run a script in the editor's own world, out of reach of the content."""
@@ -387,7 +389,8 @@ p {{ margin: 0; padding: 0; }}
         def setFocus(self):
             """Set focus to the editor."""
             super().setFocus()
-            self._run_js('document.getElementById("editor").focus()')
+            if self._ready:  # Otherwise done once loaded
+                self._run_js('document.getElementById("editor").focus()')
 
         def clear(self):
             """Clear the editor content."""
@@ -599,7 +602,7 @@ class ComposeWidget(QWidget):
 
     def __init__(self, parent, db, sync_manager, account_id=None,
                  reply_to=None, forward=None, draft=None, attachments=None, signature=None,
-                 font_size=12, zoom=100, default_attach_dir=None):
+                 font_size=12, zoom=100, default_attach_dir=None, prefill=None):
         super().__init__(parent)
         self.db = db
         self.sync_manager = sync_manager
@@ -637,7 +640,7 @@ class ComposeWidget(QWidget):
             self._setup_draft(draft)
         else:
             # New message - insert signature
-            self._setup_new_message()
+            self._setup_new_message(prefill or {})
 
         # Store initial state for change detection
         if not self._use_webengine:
@@ -1284,11 +1287,21 @@ class ComposeWidget(QWidget):
         # Return signature as-is - QTextEdit should handle <font> tags
         return f'<p><br></p>{sig}'
 
-    def _setup_new_message(self):
-        """Setup for new message with signature."""
-        if self._signature:
+    def _setup_new_message(self, prefill):
+        """Setup for new message with signature, and with the plain text parts of a mailto link."""
+        self.to_edit.setText(prefill.get('to', ''))
+        self.cc_edit.setText(prefill.get('cc', ''))
+        if prefill.get('bcc'):
+            self.bcc_edit.setText(prefill['bcc'])
+            self._bcc_label.show()
+            self.bcc_edit.show()
+        self.subject_edit.setText(prefill.get('subject', ''))
+
+        text = prefill.get('body', '')
+        if self._signature or text:
+            text = html_module.escape(text).replace('\n', '<br>')
             html_content = f'''<html><body>
-<p><br></p>
+<p>{text or '<br>'}</p>
 {self._get_signature_html()}
 </body></html>'''
             self.body_edit.setHtml(html_content)
@@ -1832,6 +1845,15 @@ class ComposeWidget(QWidget):
     def focus_to_field(self):
         """Focus the To field."""
         self.to_edit.setFocus()
+
+    def focus_first_empty(self):
+        """Focus the first of To, Subject and body that isn't filled in."""
+        if not self.to_edit.text():
+            self.to_edit.setFocus()
+        elif not self.subject_edit.text():
+            self.subject_edit.setFocus()
+        else:
+            self.focus_body()
 
     def focus_body(self):
         """Focus the body editor."""

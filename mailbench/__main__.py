@@ -52,14 +52,19 @@ def main():
             success = remove_launcher()
             sys.exit(0 if success else 1)
 
+        elif arg == "--set-default":
+            from mailbench.launcher import make_default
+            sys.exit(0 if make_default() else 1)
+
         elif arg in ("--help", "-h"):
             print("Mailbench - Python Email Client for Kerio Connect")
             print()
-            print("Usage: mailbench [options]")
+            print("Usage: mailbench [options] [mailto:address]")
             print()
             print("Options:")
             print("  --install-launcher   Create a desktop launcher for this OS")
             print("  --remove-launcher    Remove the desktop launcher")
+            print("  --set-default        Make Mailbench the default mail app (Linux)")
             print("  --help, -h           Show this help message")
             print()
             print("Run without arguments to start the application.")

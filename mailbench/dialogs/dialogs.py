@@ -400,6 +400,9 @@ class SettingsDialog(QDialog):
         add_section("Desktop")
         add_row("App launcher", add_button("Install", self._install_launcher),
                 add_button("Remove", self._remove_launcher))
+        from mailbench.launcher import can_be_default
+        if can_be_default():
+            add_row("Default mail app", add_button("Use Mailbench", self._make_default))
 
         add_section("Updates")
         add_row(f"Version {__version__}", add_button("Check for Updates",
@@ -466,6 +469,15 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "Success", text)
         else:
             QMessageBox.warning(self, "Error", "Failed to install launcher. Help > Show Log File has the reason.")
+
+    def _make_default(self):
+        """Open email links in Mailbench."""
+        from mailbench.launcher import make_default
+        if make_default():
+            QMessageBox.information(self, "Success", "Mailbench is the default mail app now.")
+        else:
+            QMessageBox.warning(self, "Error", "Mailbench couldn't be made the default mail app. "
+                                               "Help > Show Log File has the reason.")
 
     def _remove_launcher(self):
         """Remove desktop launcher."""

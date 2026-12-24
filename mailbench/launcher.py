@@ -12,6 +12,8 @@ from mailbench import windows_taskbar
 
 log = logging.getLogger(__name__)
 
+_MAILTO_TYPE = "x-scheme-handler/mailto"
+
 
 def get_executable_path():
     """Get the path to the mailbench executable."""
@@ -64,11 +66,13 @@ def create_linux_launcher():
     content = f"""[Desktop Entry]
 Name=Mailbench
 Comment=Python Email Client for Kerio Connect
-Exec={exec_path}
+Exec={exec_path} %u
 Icon={icon_name}
 Type=Application
 Categories=Network;Email;
 Terminal=false
+MimeType=x-scheme-handler/mailto;
+StartupNotify=true
 StartupWMClass=mailbench
 """
 
@@ -76,10 +80,48 @@ StartupWMClass=mailbench
         f.write(content)
 
     os.chmod(desktop_file, 0o755)
+    _run_quietly("update-desktop-database", desktop_dir)
 
     print(f"Created Linux desktop launcher: {desktop_file}")
     print("Icon installed to ~/.local/share/icons/hicolor/256x256/apps/mailbench.png")
     print("You may need to log out and back in for it to appear in your application menu.")
+    return True
+
+
+def _run_quietly(*command) -> str:
+    """Run a command of the desktop. Returns its output, or nothing if it failed."""
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("%s: %s", command[0], e)
+        return ""
+    if result.returncode:
+        log.warning("%s: %s", command[0], result.stderr.strip())
+        return ""
+    return result.stdout.strip()
+
+
+def can_be_default() -> bool:
+    """Check if Mailbench can become the default mail app on this OS."""
+    return platform.system() == "Linux"
+
+
+def is_default() -> bool:
+    """Check if mailto links open in Mailbench."""
+    return _run_quietly("xdg-mime", "query", "default", _MAILTO_TYPE) == "mailbench.desktop"
+
+
+def make_default() -> bool:
+    """Open mailto links in Mailbench from now on. Also creates the launcher, as the desktop needs it."""
+    if not can_be_default():
+        print("Mailbench can only be made the default mail app on Linux.")
+        return False
+    create_linux_launcher()
+    _run_quietly("xdg-mime", "default", "mailbench.desktop", _MAILTO_TYPE)
+    if not is_default():
+        print("Failed to make Mailbench the default mail app.")
+        return False
+    print("Mailbench is the default mail app now.")
     return True
 
 
