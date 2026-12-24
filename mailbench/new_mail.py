@@ -28,12 +28,12 @@ def _parse_date(text: str) -> Optional[datetime]:
 class NewMailPopups:
     """Notices new mail in the folders of an account and shows a popup for it."""
 
-    def __init__(self, window, sync_manager, get_setting: Callable, is_blocked: Callable, open_folder: Callable):
+    def __init__(self, window, sync_manager, get_setting: Callable, is_blocked: Callable, open_message: Callable):
         self._window = window
         self._sync_manager = sync_manager
         self._get_setting = get_setting
         self._is_blocked = is_blocked
-        self._open_folder = open_folder  # Gets account_id, folder_id
+        self._open_message = open_message  # Gets account_id, folder_id, item_id
         self._counts: dict = {}  # (account_id, folder_id) -> (unread, all)
         self._known: set = set()  # Messages that had a popup
         self._since = datetime.now(timezone.utc)
@@ -118,16 +118,17 @@ class NewMailPopups:
             new.append(message)
         if not new or self._window.is_showing_folder(account_id, folder["id"]):
             return
+        target = (account_id, folder["id"], new[0]["item_id"])  # The newest one
         place = "" if kind == "inbox" else f" in {folder.get('name', '')}"
         if len(new) == 1:
             sender = new[0]["sender_name"] or new[0]["sender_email"] or "Unknown"
-            self.show(f"{sender}{place}", new[0]["subject"] or "(No Subject)", (account_id, folder["id"]))
+            self.show(f"{sender}{place}", new[0]["subject"] or "(No Subject)", target)
         else:
             senders = list(dict.fromkeys(m["sender_name"] or m["sender_email"] for m in new))
-            self.show(f"{len(new)} new messages{place}", ", ".join(senders[:4]), (account_id, folder["id"]))
+            self.show(f"{len(new)} new messages{place}", ", ".join(senders[:4]), target)
 
     def show(self, title: str, text: str, target=None) -> bool:
-        """Show a popup. A click opens the target folder. Returns False if the desktop doesn't support it."""
+        """Show a popup. A click opens the target message. Returns False if the desktop doesn't support it."""
         self._connect()  # For a test before turning them on
         if self._desktop:
             try:
@@ -158,4 +159,4 @@ class NewMailPopups:
     def _on_clicked(self, target):
         self._raise_window()
         if target:
-            self._open_folder(*target)
+            self._open_message(*target)

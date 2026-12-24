@@ -14,6 +14,7 @@ from unittest import mock
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton, QSystemTrayIcon
 
+from mailbench import app as app_module
 from mailbench import log as log_module
 from mailbench import theme
 from mailbench.dialogs.dialogs import SettingsDialog
@@ -358,12 +359,102 @@ class PopupTests(WindowTestCase):
             self.check(inbox=(1, 1))
         self.assertEqual(self.shown, [])
 
-    def test_click_opens_the_folder(self):
+    def click_popup(self, *subjects):
+        """Get mail in the Odoo folder, newest first, and click on its popup."""
         self.turn_on("all")
-        self.popups.show("a", "b", (self.account_id, "odoo"))
-        with mock.patch.object(self.window, "_load_messages") as load:
-            self.popups._tray.messageClicked.emit()
-        load.assert_called_once_with(self.account_id, "odoo")
+        self.messages = {"odoo": [self.mail(subject) for subject in subjects]}
+        self.check(odoo=(0, 0))
+        self.check(odoo=(len(subjects), len(subjects)))
+        self.assertEqual(len(self.shown), 1)
+        self.popups._tray.messageClicked.emit()
+
+    def go_online(self):
+        """Let the window load and sync folders. Returns the calls, to answer them."""
+        self.window.connected_accounts.add(self.account_id)
+        manager = self.window.sync_manager
+        calls = mock.Mock()
+        for name in ("load_messages", "sync_messages", "fetch_message_body"):
+            patcher = mock.patch.object(manager, name, getattr(calls, name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
+
+    def selected(self):
+        message = self.window._message_list.currentIndex().data()
+        self.assertEqual(message.item_id if message else None, self.window._current_message_id)
+        return self.window._current_message_id
+
+    def test_click_opens_the_message_in_another_folder(self):
+        calls = self.go_online()
+        self.click_popup("new")
+        account_id, folder_id, on_page, on_done = calls.load_messages.call_args.args
+        self.assertEqual((account_id, folder_id), (self.account_id, "odoo"))
+        # An even newer one arrived before the click
+        on_page([self.mail("newer"), self.mail("new"), self.mail("old", 60)], 3)
+        on_done(True, None)
+        self.assertEqual(self.selected(), "new")
+        # Without showing, and so marking as read, another one first
+        self.assertEqual([call.args[1] for call in calls.fetch_message_body.call_args_list], ["new"])
+
+    def test_click_opens_the_newest_of_several(self):
+        calls = self.go_online()
+        self.click_popup("second", "first")
+        calls.load_messages.call_args.args[2]([self.mail("second"), self.mail("first")], 2)
+        self.assertEqual(self.selected(), "second")
+
+    def test_click_with_the_folder_open(self):
+        calls = self.go_online()
+        self.window._current_folder_id = "odoo"
+        self.window._display_messages([self.mail("old", 60), self.mail("older", 90)])
+        self.window._filter_entry.setText("old")
+        self.click_popup("new")
+        calls.load_messages.assert_not_called()
+        self.assertEqual(self.window._current_message_id, "old")  # It isn't in the list yet
+        calls.sync_messages.call_args.kwargs["callback"](
+            True, None, [self.mail("new"), self.mail("old", 60), self.mail("older", 90)], 3)
+        self.assertEqual(self.selected(), "new")
+        self.assertEqual(self.window._filter_entry.text(), "")  # It would hide the message
+
+    def test_late_message_does_not_take_over(self):
+        calls = self.go_online()
+        self.window._current_folder_id = "odoo"
+        self.window._display_messages([self.mail("old", 60), self.mail("older", 90)])
+        self.click_popup("new")
+        self.window._message_list.setCurrentIndex(self.window._message_model.index(1))
+        calls.sync_messages.call_args.kwargs["callback"](
+            True, None, [self.mail("new"), self.mail("old", 60), self.mail("older", 90)], 3)
+        self.assertEqual(self.selected(), "older")
+
+    def test_click_while_writing_keeps_the_message(self):
+        calls = self.go_online()
+        self.window._show_compose()
+        widget = self.window._compose_widget
+        self.window._on_module_selected("contacts")
+        self.click_popup("new")
+        calls.load_messages.assert_not_called()
+        self.assertEqual((self.window._current_module, self.window._current_folder_id), ("mail", "f"))
+        self.assertIs(self.window._preview_stack.currentWidget(), widget)
+        widget._closing = True
+
+    def test_click_while_writing_in_another_window(self):
+        calls = self.go_online()
+        window = app_module.MessageWindow(self.window, self.mail("a"), {}, False, self.account_id)
+        self.window._message_windows.append(window)
+        window.show()
+        window._show_compose()
+        with mock.patch.object(window, "activateWindow") as activate:
+            self.click_popup("new")
+        activate.assert_called_once()
+        calls.load_messages.assert_not_called()
+        window._compose_widget._closing = True
+
+    def test_click_while_only_reading_in_another_window(self):
+        calls = self.go_online()
+        window = app_module.MessageWindow(self.window, self.mail("a"), {}, False, self.account_id)
+        self.window._message_windows.append(window)
+        window.show()
+        self.click_popup("new")
+        calls.load_messages.assert_called_once()
 
     def test_failed_popup_reconnects(self):
         broken, working = mock.Mock(), mock.Mock()

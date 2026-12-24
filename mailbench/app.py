@@ -1226,7 +1226,7 @@ class MailbenchWindow(QMainWindow):
         self._junk_folder_id: Optional[str] = None
         self._popups = NewMailPopups(
             self, self.sync_manager, self.db.get_setting,
-            lambda sender: self.blocklist_manager.is_blocked(sender)[0], self._open_folder)
+            lambda sender: self.blocklist_manager.is_blocked(sender)[0], self._open_new_message)
 
         # Module state
         self._current_module = 'mail'
@@ -1243,6 +1243,7 @@ class MailbenchWindow(QMainWindow):
         self.offer_default = False  # Whether to ask to be the default mail app once connected
         self._current_folder_id: Optional[str] = None
         self._current_message_id: Optional[str] = None
+        self._waiting_message_id: Optional[str] = None  # Selected once it is in the list
         self._messages_by_id: dict[str, dict] = {}
         self._messages_loading = False  # Folder is still being loaded page by page
         self._full_sync_due = False  # Next refresh should check the whole folder
@@ -2368,6 +2369,7 @@ class MailbenchWindow(QMainWindow):
         self._full_sync_due = False
         self._full_sync_timer.stop()
         self._blocked_move_ids.clear()
+        self._waiting_message_id = None
         if account_id != self._current_account_id:
             self._module_switcher.set_badge('mail', 0)
         self._current_account_id = account_id
@@ -2439,11 +2441,11 @@ class MailbenchWindow(QMainWindow):
         self._message_model.add_messages(messages)
 
     def _display_messages(self, messages: list[dict]):
-        """Display messages in the list and select the first one."""
+        """Display messages in the list and select the first one, or the one that a popup was clicked for."""
         self._append_messages(messages)
 
         # Auto-select first message and focus list for keyboard navigation
-        if self._message_model.rowCount() > 0:
+        if not self._select_waiting_message() and self._message_model.rowCount() > 0:
             first_index = self._message_model.index(0)
             self._message_list.setCurrentIndex(first_index)
             self._on_message_clicked(first_index)
@@ -2508,6 +2510,7 @@ class MailbenchWindow(QMainWindow):
         if not msg:
             return
 
+        self._waiting_message_id = None  # The user went on to another one
         if msg.item_id == self._current_message_id:
             return
 
@@ -3625,6 +3628,44 @@ class MailbenchWindow(QMainWindow):
         return (self.isActiveWindow() and self._current_module == 'mail'
                 and (self._current_account_id, self._current_folder_id) == (account_id, folder_id))
 
+    def _open_new_message(self, account_id: int, folder_id: str, item_id: str):
+        """Show the message of a popup, or the one that the user is writing, if any."""
+        if not self._compose_widget:
+            for window in self._message_windows:
+                if window._compose_widget and window.isVisible():
+                    if window.isMinimized():
+                        window.showNormal()
+                    window.raise_()
+                    window.activateWindow()
+                    return
+        if self._current_module != 'mail':
+            self._module_switcher.set_module('mail')
+            self._on_module_selected('mail')
+        if self._compose_widget:
+            return
+        self._open_folder(account_id, folder_id)
+        self._waiting_message_id = item_id
+        if not self._select_waiting_message():
+            self._refresh_messages()  # Does nothing while the folder loads, which also selects it
+
+    def _select_waiting_message(self) -> bool:
+        """Select the message that a popup was clicked for. Returns False if it isn't in the list (yet)."""
+        item_id = self._waiting_message_id
+        if not item_id or not self._message_model.get_message(item_id):
+            return False
+        self._waiting_message_id = None
+        for attempt in range(2):
+            for row in range(self._message_model.rowCount()):
+                if self._message_model.get_message_at(row).item_id == item_id:
+                    index = self._message_model.index(row)
+                    self._message_list.setCurrentIndex(index)
+                    self._on_message_clicked(index)
+                    self._message_list.scrollTo(index)
+                    self._message_list.setFocus()
+                    return True
+            self._clear_filter()  # It hides the message
+        return False
+
     def _open_folder(self, account_id: int, folder_id: str):
         """Show a mail folder, as if the user clicked on it."""
         if self._current_module != 'mail':
@@ -3735,6 +3776,7 @@ class MailbenchWindow(QMainWindow):
                     self._show_message_count()
             finally:
                 self._suppress_auto_read = False
+            self._select_waiting_message()
 
         self.sync_manager.sync_messages(
             account_id, folder_id,
