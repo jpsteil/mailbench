@@ -38,6 +38,8 @@ class SocketTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.name = os.path.join(folder.name, "test.socket")
+        if sys.platform == "win32":  # Not a file there
+            self.name = f"mailbench-test-{os.path.basename(folder.name)}"
         for patcher in (mock.patch.object(mailto, "_socket_name", lambda: self.name),
                         mock.patch.dict(os.environ, {"XDG_ACTIVATION_TOKEN": ""})):
             patcher.start()
@@ -61,7 +63,8 @@ class SocketTests(unittest.TestCase):
         self.assertFalse(send_to_running("mailto:a@x.com"))
         listener, started = self.listen()
         self.assertTrue(started)
-        self.assertEqual(os.stat(self.name).st_mode & 0o077, 0)
+        if sys.platform != "win32":
+            self.assertEqual(os.stat(self.name).st_mode & 0o077, 0)
         self.assertTrue(self.send("mailto:a@x.com"))
         self.assertTrue(self.send("file:///etc/passwd"))
         self.assertEqual(self.urls, ["mailto:a@x.com"])
@@ -69,6 +72,7 @@ class SocketTests(unittest.TestCase):
         listener.stop()
         self.assertTrue(self.listen()[1])
 
+    @unittest.skipIf(sys.platform == "win32", "Windows removes them itself")
     def test_leftover_socket(self):
         Path(self.name).touch()
         self.assertTrue(self.listen()[1])
@@ -130,7 +134,7 @@ class OpenTests(WindowTestCase):
 
 class DefaultAppTests(unittest.TestCase):
     def make_default(self, result):
-        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}), \
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}), \
                 mock.patch("platform.system", lambda: "Linux"), mock.patch("builtins.print"), \
                 mock.patch.object(launcher.shutil, "which", lambda name: "/usr/bin/mailbench"), \
                 mock.patch.object(launcher, "_run_quietly", return_value=result) as run:
