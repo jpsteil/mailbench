@@ -68,6 +68,7 @@ class MailtoListener(QObject):
     def __init__(self, on_url: Callable[[str], None], parent: Optional[QObject] = None):
         super().__init__(parent)
         self._on_url = on_url
+        self._sockets = []  # That didn't send their link yet
         self._server = QLocalServer(self)
         self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self._server.newConnection.connect(self._on_connection)
@@ -90,15 +91,27 @@ class MailtoListener(QObject):
 
     def _on_connection(self):
         while socket := self._server.nextPendingConnection():
-            socket.disconnected.connect(socket.deleteLater)
-            socket.readyRead.connect(lambda socket=socket: self._on_data(socket))
-            self._on_data(socket)
+            # The server deletes the socket in the end. Doing it here, with a slot that holds the
+            # socket, damaged the memory and crashed PySide later on.
+            self._sockets.append(socket)
+            socket.readyRead.connect(self._on_ready)
+            socket.disconnected.connect(self._on_ready)
+        self._on_ready()
+
+    def _on_ready(self):
+        for socket in list(self._sockets):
+            if socket in self._sockets:  # Opening a link can lead to other events
+                self._on_data(socket)
 
     def _on_data(self, socket: QLocalSocket):
         if not socket.canReadLine():
-            if socket.bytesAvailable() > _MAX_REQUEST:
+            if socket.state() != QLocalSocket.LocalSocketState.ConnectedState:
+                self._sockets.remove(socket)
+            elif socket.bytesAvailable() > _MAX_REQUEST:
+                self._sockets.remove(socket)
                 socket.abort()
             return
+        self._sockets.remove(socket)
         try:
             request = json.loads(bytes(socket.readLine()))
             url, token = str(request["url"]), str(request.get("token") or "")
