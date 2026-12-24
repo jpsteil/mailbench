@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mailbench import windows_taskbar
+from mailbench import app_icon, windows_taskbar
 
 log = logging.getLogger(__name__)
 
@@ -22,31 +22,20 @@ def get_executable_path():
     return shutil.which("mailbench") or sys.executable
 
 
-def get_icon_path():
-    """Get the path to the bundled icon."""
-    package_dir = Path(__file__).parent
-    return package_dir / "resources" / "mailbench.png"
+def _linux_icons() -> dict:
+    """Get where each file of the icon goes on Linux."""
+    folder = Path.home() / ".local" / "share" / "icons" / "hicolor"
+    return {app_icon.RESOURCES / f"mailbench-{size}.png": folder / f"{size}x{size}" / "apps" / "mailbench.png"
+            for size in app_icon.LINUX_SIZES}
 
 
 def install_icon_linux():
     """Install the icon to the standard Linux icon location."""
-    icon_source = get_icon_path()
-    if not icon_source.exists():
-        print(f"Warning: Icon not found at {icon_source}")
-        return None
-
-    icon_dir = Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
-    icon_dir.mkdir(parents=True, exist_ok=True)
-
-    icon_dest = icon_dir / "mailbench.png"
-    shutil.copy2(icon_source, icon_dest)
-
-    try:
-        os.system("gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null")
-    except Exception:
-        pass
-
-    return "mailbench"
+    for source, target in _linux_icons().items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    if shutil.which("gtk-update-icon-cache"):
+        _run_quietly("gtk-update-icon-cache", "-f", "-t", str(target.parents[2]))
 
 
 def create_linux_launcher():
@@ -60,16 +49,13 @@ def create_linux_launcher():
     if not exec_path:
         exec_path = f"{sys.executable} -m mailbench"
 
-    icon_name = install_icon_linux()
-    if not icon_name:
-        icon_path = get_icon_path()
-        icon_name = str(icon_path) if icon_path.exists() else "internet-mail"
+    install_icon_linux()
 
     content = f"""[Desktop Entry]
 Name=Mailbench
 Comment=Python Email Client for Kerio Connect
 Exec={exec_path} %u
-Icon={icon_name}
+Icon=mailbench
 Type=Application
 Categories=Network;Email;
 Terminal=false
@@ -85,7 +71,6 @@ StartupWMClass=mailbench
     _run_quietly("update-desktop-database", desktop_dir)
 
     print(f"Created Linux desktop launcher: {desktop_file}")
-    print("Icon installed to ~/.local/share/icons/hicolor/256x256/apps/mailbench.png")
     print("You may need to log out and back in for it to appear in your application menu.")
     return True
 
@@ -148,10 +133,7 @@ exec {exec_path}
         f.write(content)
     os.chmod(launcher_script, 0o755)
 
-    icon_source = get_icon_path()
-    icon_dest = os.path.join(resources_dir, "mailbench.png")
-    if icon_source.exists():
-        shutil.copy2(icon_source, icon_dest)
+    shutil.copyfile(app_icon.RESOURCES / "mailbench.icns", os.path.join(resources_dir, "mailbench.icns"))
 
     plist_file = os.path.join(app_base, "Info.plist")
     plist_content = """<?xml version="1.0" encoding="UTF-8"?>
@@ -169,7 +151,7 @@ exec {exec_path}
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>
-    <string>mailbench.png</string>
+    <string>mailbench.icns</string>
 </dict>
 </plist>
 """
@@ -381,10 +363,7 @@ def remove_launcher():
             print(f"Removed: {desktop_file}")
             removed = True
 
-        icon_file = os.path.expanduser("~/.local/share/icons/hicolor/256x256/apps/mailbench.png")
-        if os.path.exists(icon_file):
-            os.remove(icon_file)
-            print(f"Removed: {icon_file}")
+        if _remove_files(*_linux_icons().values()):
             removed = True
 
         if not removed:

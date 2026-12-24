@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication
 
-from mailbench import launcher, windows_taskbar
+from mailbench import app_icon, launcher, windows_taskbar
 
 qapp = QApplication.instance() or QApplication([])
 
@@ -99,6 +99,38 @@ class TaskbarTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(windows_taskbar._PropertyValue), 8 + 2 * ctypes.sizeof(ctypes.c_void_p))
 
 
+class IconTests(unittest.TestCase):
+    def test_files(self):
+        names = [f"mailbench-{size}.png" for size in app_icon.LINUX_SIZES]
+        for name, size in [("mailbench.ico", 256), *zip(names, app_icon.LINUX_SIZES)]:
+            image = QIcon(str(app_icon.RESOURCES / name)).pixmap(size).toImage()
+            self.assertEqual(image.width(), size, name)
+            self.assertEqual(image.pixelColor(0, 0).alpha(), 0, name)
+            envelope = image.pixelColor(size * 2 // 5, size // 2)
+            self.assertGreater(envelope.red(), envelope.blue() + 100, name)
+        self.assertEqual((app_icon.RESOURCES / "mailbench.icns").read_bytes()[:4], b"icns")
+
+    def test_linux_launcher(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch("platform.system", lambda: "Linux"), \
+                mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}), mock.patch("builtins.print"), \
+                mock.patch.object(launcher, "_run_quietly"):
+            self.assertTrue(launcher.create_launcher())
+            share = Path(home) / ".local" / "share"
+            self.assertIn("\nIcon=mailbench\n", (share / "applications" / "mailbench.desktop").read_text())
+            self.assertEqual({path.parent.parent.name for path in (share / "icons").rglob("mailbench.png")},
+                             {f"{size}x{size}" for size in app_icon.LINUX_SIZES})
+            self.assertTrue(launcher.remove_launcher())
+            self.assertEqual(list(share.rglob("mailbench.*")), [])
+
+    @unittest.skipIf(sys.platform in ("win32", "darwin"), "Needs Linux")
+    def test_window_belongs_to_the_launcher(self):
+        self.addCleanup(QGuiApplication.setDesktopFileName, QGuiApplication.desktopFileName())
+        self.addCleanup(qapp.setWindowIcon, QIcon())
+        app_icon.set_up(qapp)
+        self.assertEqual(QGuiApplication.desktopFileName(), "mailbench")
+        self.assertFalse(qapp.windowIcon().isNull())
+
+
 class QuickActionTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="O'Neil & Co ")
@@ -116,6 +148,9 @@ class QuickActionTests(unittest.TestCase):
         self.assertTrue(launcher.create_launcher())
         info = plistlib.loads((self.workflow / "Contents" / "Info.plist").read_bytes())
         self.assertEqual(info["NSServices"][0]["NSMenuItem"]["default"], "Email with Mailbench")
+        bundle = self.home / "Applications" / "Mailbench.app" / "Contents"
+        icon = plistlib.loads((bundle / "Info.plist").read_bytes())["CFBundleIconFile"]
+        self.assertTrue((bundle / "Resources" / icon).is_file())
         self.assertTrue(launcher.remove_launcher())
         self.assertFalse(self.workflow.exists())
 

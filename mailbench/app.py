@@ -49,7 +49,7 @@ from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.mailto import MailtoListener, needs_confirmation, parse_mailto, request_from_args, send_to_running
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
-from mailbench import launcher, theme, windows_taskbar
+from mailbench import app_icon, launcher, theme
 from mailbench.dialogs.headers_dialog import HeadersDialog
 from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
@@ -4229,8 +4229,7 @@ def main():
     if request and send_to_running(request):
         log.info("The link or files are opened by the Mailbench that is already running")
         return
-    if sys.platform == "win32":
-        windows_taskbar.set_up(app)
+    app_icon.set_up(app)
 
     # Enable high DPI scaling
     # app.setStyle("Fusion")  # Disabled - was breaking menu hover on some systems
