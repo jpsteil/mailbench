@@ -4,6 +4,7 @@ import gc
 import http.server
 import json
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -12,7 +13,7 @@ import shiboken6
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from mailbench import app as app_module
-from mailbench.html_safety import clean_for_quote, sanitize_html
+from mailbench.html_safety import clean_for_quote, name_papers, sanitize_html
 from mailbench.kerio_client import KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager, image_name
 from tests.test_review_fixes import WindowTestCase, destroy, qapp, spin, tearDownModule, wait  # noqa: F401
 
@@ -213,6 +214,40 @@ class QuotedCommentTests(WindowTestCase):
             content = mail["displayableParts"][0]["content"]
             self.assertIn("Ann", content)
             self.assertEqual(content.count("cid:"), 2)
+
+
+class PaperTests(unittest.TestCase):
+    def test_light_backgrounds_get_names(self):
+        for style, expected in (
+            ("background:#fff", "background:var(--paper-0, #fff)"),
+            ("color:red;BACKGROUND-COLOR: White ;margin:0", "color:red;BACKGROUND-COLOR: var(--paper-0, White) ;margin:0"),
+            ("background: none repeat 0 0 rgb(244, 244, 244)", "background: none repeat 0 0 var(--paper-1, rgb(244, 244, 244))"),
+            ("background:#e0e0e0", "background:var(--paper-4, #e0e0e0)"),
+        ):
+            with self.subTest(style):
+                self.assertEqual(name_papers(f'<p style="{style}">x</p>'), (f'<p style="{expected}">x</p>', ""))
+
+    def test_everything_else_stays(self):
+        for html in ('<p style="background:#fff4b0">', '<p style="background:#ccc">', '<p style="color:#fff">',
+                     '<p style="background:url(white.png)">', '<p style="background:#ffffff80">',
+                     '<p style="background:rgb(999)">', "<p>background:#fff</p>", '<p style="background:navajowhite">',
+                     '<td bgcolor="#fff4b0">', '<td bgcolor="red">'):
+            with self.subTest(html):
+                self.assertEqual(name_papers(html), (html, ""))
+
+    def test_old_attributes_get_rules(self):
+        html = '<td bgcolor="#FFFFFF"><td bgcolor=ffffff><td bgcolor="#FFFFFF"><td bgcolor="white}</style><script>">'
+        shown, rules = name_papers(html)
+        self.assertEqual(shown, html)
+        self.assertEqual(rules, '[bgcolor="#FFFFFF" i] { background-color: var(--paper-0, #FFFFFF); } '
+                                '[bgcolor="ffffff" i] { background-color: var(--paper-0, #ffffff); } '
+                                '[bgcolor="white" i] { background-color: var(--paper-0, #ffffff); }')
+
+    def test_broken_emails_are_quick(self):
+        for part in ('<p style="background:', "<p style='background:#fff", " bgcolor=", "background:" * 5, ' style="background:#fff" '):
+            start = time.monotonic()
+            name_papers(part * 20000)
+            self.assertLess(time.monotonic() - start, 3, part)
 
 
 class ImageNameTests(unittest.TestCase):

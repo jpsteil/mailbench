@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from mailbench.kerio_client import KerioConfig, KerioSession
+from mailbench.theme import DARK_THEMES
 from mailbench.version import __version__
 
 
@@ -372,7 +373,7 @@ class SettingsDialog(QDialog):
 
         add_section("Appearance")
         self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["System", "Light", "Dark"])
+        self.theme_combo.addItems(["System", "Light", *DARK_THEMES])
         self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findText(self.db.get_setting("theme", "System"))))
         add_row("Theme", self.theme_combo)
         self.font_spin = QSpinBox()

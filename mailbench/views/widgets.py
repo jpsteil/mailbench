@@ -12,10 +12,11 @@ from PySide6.QtWidgets import (
 )
 
 from mailbench import theme
+from mailbench.html_safety import PAPER_LIMITS
 from mailbench.icons import get_icon, set_icon
 
 try:
-    from PySide6.QtWebEngineCore import QWebEngineSettings
+    from PySide6.QtWebEngineCore import QWebEngineScript, QWebEngineSettings
 except ImportError:
     QWebEngineSettings = None
 
@@ -50,6 +51,13 @@ def add_key(widget: QWidget, key: str, handler: Callable) -> QShortcut:
     return shortcut
 
 
+def paper_variables() -> dict:
+    """Get the CSS variables that fit the light backgrounds of emails to the current colors."""
+    dark = theme.is_dark() and hasattr(QWebEngineSettings.WebAttribute, "ForceDarkMode")
+    colors = theme.paper_colors(len(PAPER_LIMITS)) if dark else ["initial"] * len(PAPER_LIMITS)  # Leaves them alone
+    return {f"--paper-{i}": color for i, color in enumerate(colors)}
+
+
 def update_web_view(view):
     """Show the page of a browser view in the current colors. Only changes how it looks here."""
     attribute = getattr(QWebEngineSettings.WebAttribute, "ForceDarkMode", None)  # Since Qt 6.7
@@ -57,6 +65,11 @@ def update_web_view(view):
         view.settings().setAttribute(attribute, theme.is_dark())
         # A page can't be given a dark background, as that would be changed too
         view.page().setBackgroundColor(QColor("transparent" if theme.is_dark() else theme.SURFACE))
+    if not view.settings().testAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled):  # Shows a received email
+        code = "".join(f"document.documentElement.style.setProperty('{name}', '{color}');"
+                       for name, color in paper_variables().items())
+        # Security: apart from the scripts of emails, which stay off
+        view.page().runJavaScript(code, QWebEngineScript.ScriptWorldId.ApplicationWorld.value)
 
 
 def style_search(edit: QLineEdit, placeholder: str):

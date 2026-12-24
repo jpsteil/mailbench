@@ -6,6 +6,53 @@ import re
 _MAX_PASSES = 20
 
 
+# Light backgrounds, which name_papers() gives names: from white to light gray, by their darkest part
+PAPER_LIMITS = (250, 244, 236, 228, 220)
+_NAMED_PAPERS = {"white": "#ffffff", "snow": "#fffafa", "ghostwhite": "#f8f8ff", "whitesmoke": "#f5f5f5",
+                 "gainsboro": "#dcdcdc"}
+_STYLE = re.compile(r"""(\sstyle\s*=\s*)("[^"]*"|'[^']*')""", re.IGNORECASE)
+_BACKGROUND = re.compile(
+    r"""(\bbackground(?:-color)?\s*:[^;"'<>(]*?)(\#[0-9a-f]{6}\b|\#[0-9a-f]{3}\b|rgb\([\d\s,]+\)|\b[a-z]*white[a-z]*\b"""
+    r"""|\bsnow\b|\bgainsboro\b)""", re.IGNORECASE)
+_BGCOLOR = re.compile(r"""\sbgcolor\s*=\s*["']?\s*(\#?[0-9a-z]+)""", re.IGNORECASE)
+
+
+def _find_paper(color: str) -> int:
+    """Get which of PAPER_LIMITS a color belongs to, or -1 if it isn't white or a light gray."""
+    color = _NAMED_PAPERS.get(color.lower(), color)
+    if color.lower().startswith("rgb"):
+        parts = [int(part) for part in re.findall(r"\d+", color)]
+    else:
+        digits = color.lstrip("#")
+        if len(digits) == 3:
+            digits = "".join(digit * 2 for digit in digits)
+        if not re.fullmatch(r"[0-9a-fA-F]{6}", digits):
+            return -1
+        parts = [int(digits[i:i + 2], 16) for i in (0, 2, 4)]
+    if len(parts) != 3 or max(parts) - min(parts) > 12:
+        return -1
+    return next((i for i, limit in enumerate(PAPER_LIMITS) if min(parts) >= limit), -1)
+
+
+def name_papers(html: str) -> tuple[str, str]:
+    """Let the white and light gray backgrounds in an email be changed by the CSS variables --paper-0 and up.
+
+    Without these, they stay as they are. Only for display. Returns (html, style rules to add).
+    """
+    def replace(match):
+        paper = _find_paper(match.group(2))
+        return match.group(0) if paper < 0 else f"{match.group(1)}var(--paper-{paper}, {match.group(2)})"
+
+    html = _STYLE.sub(lambda match: match.group(1) + _BACKGROUND.sub(replace, match.group(2)), html)
+    rules = []
+    for color in sorted(set(_BGCOLOR.findall(html))):
+        paper = _find_paper(color)
+        if paper >= 0:
+            value = _NAMED_PAPERS.get(color.lower()) or "#" + color.lstrip("#")
+            rules.append(f'[bgcolor="{color}" i] {{ background-color: var(--paper-{paper}, {value}); }}')
+    return html, " ".join(rules)
+
+
 def with_content_policy(html: str, allow_images: bool) -> str:
     """Tell the browser engine what an email may load: only images, and remote ones only if allowed.
 

@@ -51,7 +51,7 @@ from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import app_icon, launcher, theme
 from mailbench.dialogs.headers_dialog import HeadersDialog
-from mailbench.html_safety import block_remote_images, sanitize_html, with_content_policy
+from mailbench.html_safety import block_remote_images, name_papers, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
 from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
 from mailbench.version import __version__
@@ -63,8 +63,8 @@ from mailbench.views.contact_detail import ContactDetailView
 from mailbench.views.notes_view import NotesView
 from mailbench.views.tasks_view import TasksView
 from mailbench.views.widgets import (
-    ImagesBanner, MessageHeader, add_key, create_attachment_card, icon_button, parse_kerio_date, style_search,
-    update_web_view
+    ImagesBanner, MessageHeader, add_key, create_attachment_card, icon_button, paper_variables, parse_kerio_date,
+    style_search, update_web_view
 )
 
 
@@ -84,14 +84,16 @@ def display_html(body: str, subject: str, allow_images: bool, fold: bool = True)
         body = block_remote_images(body)
         blocked = body != original
     if fold:
-        body = with_content_policy(with_style(fold_quotes(body, subject)), allow_images)
+        body, rules = name_papers(fold_quotes(body, subject))
+        rules += " :root {" + "".join(f" {name}: {color};" for name, color in paper_variables().items()) + " }"
+        body = with_content_policy(with_style(body, rules), allow_images)
     return body, blocked
 
 
-def with_style(body: str) -> str:
-    """Add the default fonts and spacing to an HTML body."""
+def with_style(body: str, rules: str = "") -> str:
+    """Add the default fonts and spacing, and other style rules, to an HTML body."""
     style = ("<style>body { font-family: sans-serif; margin: 8px 3px; } p { margin: 0.3em 0; } div { margin: 0; }"
-             f"{FOLD_STYLE}</style>")
+             f"{FOLD_STYLE}{rules}</style>")
     if body.lower().strip().startswith(('<!doctype', '<html')):
         # Insert style after <head> or <html> tag
         for tag in ['<head>', '<HEAD>', '<html>', '<HTML>']:
@@ -1965,8 +1967,9 @@ class MailbenchWindow(QMainWindow):
         self._statusbar.addPermanentWidget(self._zoom_label)
 
     def _apply_theme(self):
-        """Show all windows in the light or dark colors."""
-        theme.set_dark(self._dark_mode)
+        """Show all windows in the colors of the theme."""
+        chosen = self._theme_setting in theme.DARK_THEMES
+        theme.set_theme(self._theme_setting if chosen else "Dark" if self._dark_mode else "Light")
         QApplication.instance().setPalette(theme.palette())
         self.setStyleSheet(theme.stylesheet())
         update_icons(self)
@@ -2060,10 +2063,10 @@ class MailbenchWindow(QMainWindow):
         """Detect if dark mode should be used based on theme setting."""
         if sys.platform == "win32":
             # So Windows draws its parts, like title bars and lists, in the same colors
-            QApplication.styleHints().setColorScheme({
-                "Dark": Qt.ColorScheme.Dark, "Light": Qt.ColorScheme.Light,
-            }.get(self._theme_setting, Qt.ColorScheme.Unknown))  # Unknown follows Windows
-        if self._theme_setting == "Dark":
+            schemes = {"Light": Qt.ColorScheme.Light, **dict.fromkeys(theme.DARK_THEMES, Qt.ColorScheme.Dark)}
+            # Unknown follows Windows
+            QApplication.styleHints().setColorScheme(schemes.get(self._theme_setting, Qt.ColorScheme.Unknown))
+        if self._theme_setting in theme.DARK_THEMES:
             return True
         elif self._theme_setting == "Light":
             return False
@@ -2076,15 +2079,17 @@ class MailbenchWindow(QMainWindow):
             self._apply_theme_setting("System")
 
     def _apply_theme_setting(self, theme_name: str):
-        """Apply a theme setting: System, Light or Dark."""
+        """Apply a theme setting: System, Light or one of the dark themes."""
         self._theme_setting = theme_name
+        if theme_name in theme.DARK_THEMES:
+            self.db.set_setting("dark_theme", theme_name)  # For the Dark Mode menu item
         self._dark_mode = self._detect_dark_mode()
         self._dark_mode_action.setChecked(self._dark_mode)
         self._apply_theme()
 
     def _toggle_dark_mode(self):
-        """Toggle dark mode (switches between Light and Dark, ignoring System)."""
-        setting = "Light" if self._dark_mode else "Dark"
+        """Switch between Light and the dark theme that was used last, ignoring System."""
+        setting = "Light" if self._dark_mode else self.db.get_setting("dark_theme", "Dark")
         self.db.set_setting("theme", setting)
         self._apply_theme_setting(setting)
 

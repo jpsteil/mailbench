@@ -1,5 +1,5 @@
 """The colors, style sheet and painted parts shared by all modules."""
-# set_dark() defines the color names, which the linter can't see
+# set_theme() defines the color names, which the linter can't see
 # ruff: noqa: F821
 
 import sys
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QPushButton, QWidget
 
 from mailbench.folder_items import NOTE_COLORS
 
-# name: (light, dark). Read them as theme.NAME when needed, as set_dark() changes them.
+# name: (light, dark). Read them as theme.NAME when needed, as set_theme() changes them.
 _COLORS = {
     "ACCENT": ("#1a66d6", "#2f72d6"),  # Behind white text
     "ACCENT_HOVER": ("#1552ad", "#4484e4"),
@@ -29,6 +29,7 @@ _COLORS = {
     "TEXT": ("#202124", "#e6e7ea"),
     "MUTED": ("#5f6368", "#a6aab2"),
     "DISABLED": ("#a0a4aa", "#6f737b"),
+    "PLACEHOLDER": ("#80868b", "#80868b"),
     "SELECTION": ("#cfe0fb", "#33598f"),  # Selected text
     "DANGER": ("#c5221f", "#f28b82"),
     "DANGER_PALE": ("#fbdcd9", "#5a2b28"),
@@ -43,31 +44,107 @@ _COLORS = {
     "SCROLL_HOVER": ("#a3a8b0", "#73777f"),
     "OTHER_MONTH": ("#fafbfc", "#25262a"),
     "TODAY_FILL": ("#eff5fe", "#242c3a"),
+    "NOTE": ("#ffffff", "#303136"),  # Card without a color
 }
-_NOTES_DARK = {"White": "#303136", "Yellow": "#574c1e", "Pink": "#5a3040", "Green": "#2c4a2f", "Blue": "#28405f"}
+_NOTES_DARK = {"Yellow": "#574c1e", "Pink": "#5a3040", "Green": "#2c4a2f", "Blue": "#28405f"}
+# Dark themes that aren't nearly black. The other colors are mixed from these, see _mixed_colors().
+_MAIN_COLORS = ("SURFACE", "PANEL", "LINE", "BORDER", "ACCENT_PALE", "ACCENT", "ACCENT_TEXT", "TEXT", "MUTED")
+_TINTED = {
+    "Slate": ("#2b3444", "#364154", "#566479", "#74839b", "#345285", "#2f72d6", "#a3c5fb", "#e8edf5", "#b3bfd0"),
+    "Lagoon": ("#1f3a40", "#29484f", "#47696f", "#648a91", "#1c5b62", "#14808a", "#7fd6de", "#e4f1f2", "#a9c4c8"),
+    "Forest": ("#26382f", "#31463b", "#506a5b", "#6d8a79", "#2c5842", "#2d8255", "#8fdcb0", "#e8f0ea", "#b0c4b7"),
+    "Plum": ("#352c42", "#423753", "#62547a", "#81719b", "#5b4684", "#8259c9", "#cdb4fa", "#eee9f5", "#c0b4d0"),
+    "Mocha": ("#3a322c", "#483e37", "#6a5d53", "#8a7b6f", "#6b4d33", "#ab6028", "#f2bd8f", "#f3ece5", "#c9bbae"),
+    "Graphite": ("#3a3d42", "#474b51", "#666b73", "#858b94", "#395680", "#2f72d6", "#adcbfa", "#f0f1f3", "#c1c5cb"),
+}
+DARK_THEMES = ("Dark", *_TINTED)
 _dark = False
 _CHECK_MARK = (Path(__file__).parent / "resources" / "check.svg").as_posix()
 
 
-def set_dark(dark: bool):
-    """Switch between the light and dark colors. Windows need the new palette and style sheet after it."""
+def _mix(first: str, second: str, share: float) -> str:
+    """Get a color between two others, with this share of the second one."""
+    pairs = zip(QColor(first).getRgb()[:3], QColor(second).getRgb()[:3])
+    return QColor(*(round(a + (b - a) * share) for a, b in pairs)).name()
+
+
+def _mixed_colors(theme: str) -> dict:
+    """Get the colors of a tinted theme that differ from the dark ones."""
+    c = dict(zip(_MAIN_COLORS, _TINTED[theme]))
+    return {
+        **c,
+        "ACCENT_HOVER": _mix(c["ACCENT"], "#ffffff", 0.12),
+        "BUTTON": _mix(c["PANEL"], c["LINE"], 0.35),
+        "HOVER": _mix(c["PANEL"], c["LINE"], 0.35),
+        "FAINT_LINE": _mix(c["SURFACE"], c["LINE"], 0.45),
+        "CHECK_BORDER": _mix(c["BORDER"], c["TEXT"], 0.35),
+        "DISABLED": _mix(c["SURFACE"], c["MUTED"], 0.55),
+        "PLACEHOLDER": _mix(c["SURFACE"], c["MUTED"], 0.8),
+        "SELECTION": _mix(c["ACCENT_PALE"], c["ACCENT"], 0.35),
+        "DANGER": "#f9a49c",
+        "DANGER_PALE": _mix(c["SURFACE"], "#b3261e", 0.45),
+        "SUCCESS": "#93dba8",
+        "DROP": _mix(c["ACCENT_PALE"], c["ACCENT"], 0.55),
+        "BANNER": _mix(c["SURFACE"], "#8a6a10", 0.45),
+        "BANNER_TEXT": "#f5e6b8",
+        "BANNER_HOVER": _mix(c["SURFACE"], "#8a6a10", 0.7),
+        "SCROLL": c["BORDER"],
+        "SCROLL_HOVER": _mix(c["BORDER"], c["TEXT"], 0.35),
+        "OTHER_MONTH": _mix(c["SURFACE"], c["PANEL"], 0.6),
+        "TODAY_FILL": _mix(c["SURFACE"], c["ACCENT_PALE"], 0.5),
+        "NOTE": _mix(c["PANEL"], c["LINE"], 0.35),
+    }
+
+
+def set_theme(theme: str):
+    """Switch to the colors of 'Light' or one of DARK_THEMES. Windows need the new palette and style sheet after it."""
     global _dark
-    _dark = dark
-    globals().update({name: colors[dark] for name, colors in _COLORS.items()})
+    _dark = theme != "Light"
+    colors = {name: pair[_dark] for name, pair in _COLORS.items()}
+    if theme in _TINTED:
+        colors.update(_mixed_colors(theme))
+    globals().update(colors)
 
 
 def is_dark() -> bool:
-    """Check if the dark colors are in use."""
+    """Check if the colors of a dark theme are in use."""
     return _dark
 
 
-set_dark(False)
+set_theme("Light")
+
+
+def paper_colors(count: int) -> list[str]:
+    """Get what an email's white background, and ever darker grays, need to be to fit the dark colors.
+
+    The browser engine shows light backgrounds dark by turning their lightness around, but white nearly black. So
+    this turns SURFACE around, and gets lighter for the grays, which then end up a little darker than SURFACE.
+    """
+    paper = _turn_lightness(SURFACE)
+    return [_mix(paper, "#ffffff", 0.6 * step / max(1, count - 1)) for step in range(count)]
+
+
+def _turn_lightness(color: str) -> str:
+    """Make a dark color light, or the reverse, like the browser engine does: from L to 110 - L in CIELAB."""
+    red, green, blue = (part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4
+                        for part in QColor(color).getRgbF()[:3])
+    x = (0.4124 * red + 0.3576 * green + 0.1805 * blue) / 0.9505
+    y = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    z = (0.0193 * red + 0.1192 * green + 0.9505 * blue) / 1.089
+    fx, fy, fz = (part ** (1 / 3) if part > 0.008856 else 7.787 * part + 16 / 116 for part in (x, y, z))
+    change = (110 - 2 * (116 * fy - 16)) / 116  # The same for all three keeps the color
+    x, y, z = ((part + change) ** 3 if part + change > 0.2069 else (part + change - 16 / 116) / 7.787
+               for part in (fx, fy, fz))
+    x, z = x * 0.9505, z * 1.089
+    linear = (3.2406 * x - 1.5372 * y - 0.4986 * z, -0.9689 * x + 1.8758 * y + 0.0415 * z,
+              0.0557 * x - 0.2040 * y + 1.0570 * z)
+    return QColor.fromRgbF(*(min(1.0, max(0.0, 12.92 * part if part <= 0.0031308 else 1.055 * part ** (1 / 2.4) - 0.055))
+                             for part in linear)).name()
 
 
 def note_color(name: str) -> str:
     """Get the color of a note's card."""
-    colors = _NOTES_DARK if _dark else NOTE_COLORS
-    return colors.get(name, colors["White"])
+    return (_NOTES_DARK if _dark else NOTE_COLORS).get(name, NOTE)
 
 
 # Background and text of the circles with initials
@@ -85,7 +162,7 @@ def palette() -> QPalette:
         (role.Window, PANEL), (role.WindowText, TEXT), (role.Base, SURFACE), (role.AlternateBase, PANEL),
         (role.Text, TEXT), (role.Button, BUTTON), (role.ButtonText, TEXT), (role.BrightText, "#ffffff"),
         (role.Highlight, SELECTION), (role.HighlightedText, TEXT), (role.Link, ACCENT_TEXT),
-        (role.PlaceholderText, "#80868b"), (role.ToolTipBase, SURFACE), (role.ToolTipText, TEXT),
+        (role.PlaceholderText, PLACEHOLDER), (role.ToolTipBase, SURFACE), (role.ToolTipText, TEXT),
     ):
         result.setColor(name, QColor(color))
     for name in (role.WindowText, role.Text, role.ButtonText):

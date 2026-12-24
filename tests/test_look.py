@@ -7,12 +7,14 @@ import unittest
 
 from tests.test_review_fixes import WindowTestCase, qapp, spin, tearDownModule, wait  # noqa: F401 (sets up Qt first)
 from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu, QWidget
 
 from mailbench import app as app_module
 from mailbench import theme
 from mailbench.app import MessageListModel, day_heading, display_html
+from mailbench.dialogs.dialogs import SettingsDialog
 from mailbench.kerio_client import KerioError, SyncManager
 from mailbench.quoted_text import fold_quotes, text_to_html
 from mailbench.views.contact_detail import MultiValueEditor
@@ -755,7 +757,7 @@ class MailViewTests(WindowTestCase):
         self.assertFalse(window.isVisible())
 
     def test_dark_mode(self):
-        self.addCleanup(theme.set_dark, False)
+        self.addCleanup(theme.set_theme, "Light")
         window = self.window
         window._on_message_clicked(self.model.index(0))
         window._show_compose()
@@ -784,7 +786,7 @@ class MailViewTests(WindowTestCase):
         self.assertEqual(window._reply_action.icon().pixmap(20, 20).toImage(), icon)
 
     def test_dark_mode_is_remembered(self):
-        self.addCleanup(theme.set_dark, False)
+        self.addCleanup(theme.set_theme, "Light")
         self.window.db.set_setting("theme", "Dark")
         with mock.patch.object(app_module, "Database", lambda: self.window.db):
             other = app_module.MailbenchWindow()
@@ -793,6 +795,79 @@ class MailViewTests(WindowTestCase):
         self.addCleanup(other.sync_manager.shutdown)
         self.assertTrue(theme.is_dark())
         self.assertTrue(other._dark_mode_action.isChecked())
+
+    def test_dark_mode_returns_to_the_chosen_theme(self):
+        self.addCleanup(theme.set_theme, "Light")
+        window = self.window
+        dialog = SettingsDialog(window, window.db, window)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual([dialog.theme_combo.itemText(i) for i in range(dialog.theme_combo.count())],
+                         ["System", "Light", "Dark", "Slate", "Lagoon", "Forest", "Plum", "Mocha", "Graphite"])
+        dialog.theme_combo.setCurrentText("Slate")
+        dialog.save_dir_edit.setText("/")
+        dialog._save()
+        slate = theme.SURFACE
+        self.assertEqual(QApplication.palette().base().color().name(), slate)
+        self.assertTrue(window._dark_mode_action.isChecked())
+        window._dark_mode_action.trigger()
+        self.assertEqual((window.db.get_setting("theme"), theme.SURFACE), ("Light", "#ffffff"))
+        window._dark_mode_action.trigger()
+        self.assertEqual((window.db.get_setting("theme"), theme.SURFACE), ("Slate", slate))
+
+    def test_theme_colors_are_readable(self):
+        self.addCleanup(theme.set_theme, "Light")
+
+        def luminance(color):
+            parts = [part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4
+                     for part in QColor(color).getRgbF()[:3]]
+            return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+        def contrast(first, second):
+            low, high = sorted((luminance(first), luminance(second)))
+            return (high + 0.05) / (low + 0.05)
+
+        for name in theme.DARK_THEMES[1:]:
+            theme.set_theme(name)
+            self.assertTrue(theme.is_dark())
+            for text, background, least in (
+                (theme.TEXT, theme.SURFACE, 7), (theme.TEXT, theme.ACCENT_PALE, 4.5), (theme.TEXT, theme.SELECTION, 4.5),
+                (theme.TEXT, theme.DROP, 4.5), (theme.MUTED, theme.PANEL, 4.5), (theme.MUTED, theme.ACCENT_PALE, 4),
+                (theme.ACCENT_TEXT, theme.ACCENT_PALE, 4), (theme.DANGER, theme.DANGER_PALE, 4.5),
+                (theme.BANNER_TEXT, theme.BANNER, 4.5), ("#ffffff", theme.ACCENT, 4.5),
+                # The lines, which are hard to see in the usual dark colors
+                (theme.LINE, theme.SURFACE, 1.9), (theme.LINE, theme.PANEL, 1.6), (theme.BORDER, theme.SURFACE, 2.9),
+            ):
+                with self.subTest(theme=name, text=text, background=background):
+                    self.assertGreaterEqual(contrast(text, background), least)
+
+    def test_light_backgrounds_in_emails_fit_the_theme(self):
+        self.addCleanup(theme.set_theme, "Light")
+        body = ('<table bgcolor="#F4F4F4" width="100%" height="200"><tr><td>'
+                '<div style="background: white; height: 100px">Hi</div></td></tr></table>')
+        window = app_module.MessageWindow(
+            self.window, {"subject": "News"}, {"body": body, "body_type": "html"}, False, 1)
+        self.window._message_windows.append(window)
+        window.show()
+        view = window.body_text
+
+        def colors():
+            image = view.grab().toImage()
+            return [image.pixelColor(view.width() // 2, y) for y in (25, 110)]  # Outside and inside the white part
+
+        def differs(color, other):
+            return max(abs(a - b) for a, b in zip(color.getRgb(), QColor(other).getRgb()))
+
+        wait(lambda: differs(colors()[0], "#f4f4f4") <= 3)  # Loaded
+        for name, outside in (("Light", "#f4f4f4"), ("Slate", None), ("Graphite", None), ("Light", "#f4f4f4")):
+            with self.subTest(theme=name):  # Changed while the email is open
+                self.window._apply_theme_setting(name)
+                wait(lambda: differs(colors()[1], theme.SURFACE) <= 3)
+                outer, inner = colors()
+                self.assertLessEqual(differs(inner, theme.SURFACE), 3)
+                self.assertLess(outer.lightness(), inner.lightness())
+                self.assertLessEqual(differs(outer, outside or theme.SURFACE), 3 if outside else 14)
+        # Only the display changes, not what a reply quotes
+        self.assertNotIn("--paper", window.full_data["body"])
 
     def test_folder_counts(self):
         panel = self.window._folder_panel
