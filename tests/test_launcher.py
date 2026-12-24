@@ -122,6 +122,71 @@ class IconTests(unittest.TestCase):
             self.assertTrue(launcher.remove_launcher())
             self.assertEqual(list(share.rglob("mailbench.*")), [])
 
+    def start_with(self, system, home):
+        for patcher in (mock.patch("platform.system", lambda: system), mock.patch("builtins.print"),
+                        mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}),
+                        mock.patch.object(launcher, "_run_quietly")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def temporary_home(self) -> Path:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Path(folder.name)
+
+    def test_update_on_linux(self):
+        home = self.temporary_home()
+        self.start_with("Linux", home)
+        desktop_file = home / ".local" / "share" / "applications" / "mailbench.desktop"
+        icons = home / ".local" / "share" / "icons"
+        desktop_file.parent.mkdir(parents=True)
+        for old in ("internet-mail", "/venv/site-packages/mailbench/resources/mailbench.png"):
+            desktop_file.write_text(f"[Desktop Entry]\nExec=/my/own/command %u\nIcon={old}\nName=Post\n")
+            launcher.update_icon()
+            self.assertEqual(desktop_file.read_text(),
+                             "[Desktop Entry]\nExec=/my/own/command %u\nIcon=mailbench\nName=Post\n")
+        icon = icons / "hicolor" / "64x64" / "apps" / "mailbench.png"
+        new = (app_icon.RESOURCES / "mailbench-64.png").read_bytes()
+        self.assertEqual(icon.read_bytes(), new)
+
+        icon.write_bytes(b"The icon of an earlier version")
+        launcher.update_icon()
+        self.assertEqual(icon.read_bytes(), new)
+        with mock.patch.object(launcher, "install_icon_linux") as install:
+            launcher.update_icon()
+            install.assert_not_called()
+
+    def test_update_keeps_a_chosen_icon(self):
+        home = self.temporary_home()
+        self.start_with("Linux", home)
+        desktop_file = home / ".local" / "share" / "applications" / "mailbench.desktop"
+        desktop_file.parent.mkdir(parents=True)
+        desktop_file.write_text("[Desktop Entry]\nIcon=/home/me/cat.png\n")
+        launcher.update_icon()
+        self.assertIn("Icon=/home/me/cat.png", desktop_file.read_text())
+        self.assertFalse((home / ".local" / "share" / "icons").exists())
+
+    def test_update_on_macos(self):
+        home = self.temporary_home()
+        self.start_with("Darwin", home)
+        launcher.create_launcher()
+        contents = home / "Applications" / "Mailbench.app" / "Contents"
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        # As earlier versions left it
+        (contents / "Info.plist").write_bytes(plistlib.dumps({**info, "CFBundleIconFile": "mailbench.png"}))
+        (contents / "Resources" / "mailbench.icns").unlink()
+        launcher.update_icon()
+        self.assertEqual(plistlib.loads((contents / "Info.plist").read_bytes()), info)
+        self.assertEqual((contents / "Resources" / "mailbench.icns").read_bytes(),
+                         (app_icon.RESOURCES / "mailbench.icns").read_bytes())
+
+    def test_update_without_a_launcher(self):
+        for system in ("Linux", "Darwin", "Windows"):
+            home = self.temporary_home()
+            self.start_with(system, home)
+            launcher.update_icon()
+            self.assertEqual(list(home.iterdir()), [], system)
+
     @unittest.skipIf(sys.platform in ("win32", "darwin"), "Needs Linux")
     def test_window_belongs_to_the_launcher(self):
         self.addCleanup(QGuiApplication.setDesktopFileName, QGuiApplication.desktopFileName())

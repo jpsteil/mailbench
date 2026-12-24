@@ -4236,6 +4236,7 @@ def main():
 
     window = MailbenchWindow()
     window.show()
+    threading.Thread(target=launcher.update_icon, daemon=True).start()
     window.listen_for_mailto()
     window.offer_default = True
     if request:

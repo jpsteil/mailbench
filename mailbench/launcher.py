@@ -1,9 +1,11 @@
 """Desktop launcher creation for Mailbench."""
 
+import filecmp
 import logging
 import os
 import platform
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -332,6 +334,56 @@ def _remove_files(*paths) -> bool:
             print(f"Removed: {path}")
             removed = True
     return removed
+
+
+def update_icon():
+    """Give the launcher the icon of this version, if there is a launcher. Windows shortcuts use the installed file."""
+    try:
+        if platform.system() == "Linux":
+            _update_linux_icon()
+        elif platform.system() == "Darwin":
+            _update_macos_icon()
+    except (OSError, ValueError) as e:  # It still works with the old one
+        log.warning("Icon of the launcher not updated: %s", e)
+
+
+def _is_current(source: Path, target: Path) -> bool:
+    return target.is_file() and filecmp.cmp(source, target, shallow=False)
+
+
+def _update_linux_icon():
+    desktop_file = Path.home() / ".local" / "share" / "applications" / "mailbench.desktop"
+    if not desktop_file.is_file():
+        return
+    text = desktop_file.read_text(encoding="utf-8")
+    # Earlier versions used these. Keep an icon that the user chose
+    new_text = re.sub(r"^Icon=(internet-mail|/.*/mailbench/resources/mailbench\.png)$", "Icon=mailbench", text,
+                      count=1, flags=re.MULTILINE)
+    if not re.search(r"^Icon=mailbench$", new_text, re.MULTILINE):
+        return
+    if not all(_is_current(source, target) for source, target in _linux_icons().items()):
+        install_icon_linux()
+        log.info("Icon of the launcher updated")
+    if new_text != text:
+        desktop_file.write_text(new_text, encoding="utf-8")
+        log.info("Launcher uses Mailbench's own icon now")
+
+
+def _update_macos_icon():
+    bundle = Path.home() / "Applications" / "Mailbench.app"
+    info_file = bundle / "Contents" / "Info.plist"
+    if not info_file.is_file():
+        return
+    info = plistlib.loads(info_file.read_bytes())
+    source, target = app_icon.RESOURCES / "mailbench.icns", bundle / "Contents" / "Resources" / "mailbench.icns"
+    if info.get("CFBundleIconFile") == target.name and _is_current(source, target):
+        return
+    target.parent.mkdir(exist_ok=True)
+    shutil.copyfile(source, target)
+    info["CFBundleIconFile"] = target.name
+    info_file.write_bytes(plistlib.dumps(info))
+    os.utime(bundle)  # The Finder looks at it again
+    log.info("Icon of the launcher updated")
 
 
 def create_launcher():
