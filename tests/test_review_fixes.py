@@ -312,11 +312,11 @@ class MessageTests(WindowTestCase):
 
     def test_filtered_count(self):
         status = self.window._statusbar.currentMessage
-        self.window._filter_entry.setText("apple")
+        self.window._search_box.edit.setText("apple")
         self.assertEqual(status(), "2 of 3 messages")
         self.window._on_message_moved(True, None, "A")
         self.assertEqual(status(), "1 of 2 messages")
-        self.window._filter_entry.clear()
+        self.window._search_box.edit.clear()
         self.assertEqual(status(), "2 messages")
 
 

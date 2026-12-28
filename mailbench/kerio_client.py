@@ -618,10 +618,13 @@ class SyncManager:
                 to_name = first_to.get("name", "") if isinstance(first_to, dict) else ""
                 to_email = first_to.get("address", "") if isinstance(first_to, dict) else str(first_to)
                 to_count = len(to_list) if isinstance(to_list, list) else 1
+                to_all = "\n".join(f"{to.get('name', '')}\n{to.get('address', '')}" for to in to_list
+                                   if isinstance(to, dict))
             else:
                 to_name = ""
                 to_email = ""
                 to_count = 0
+                to_all = ""
 
             # Check for attachments - Kerio may use different field names
             has_attachments = (msg.get("hasAttachment", False) or
@@ -636,6 +639,7 @@ class SyncManager:
                 "to_name": to_name,
                 "to_email": to_email,
                 "to_count": to_count,
+                "to_all": to_all,  # For searching
                 "date_received": msg.get("receiveDate", ""),
                 "is_read": msg.get("isSeen", False),
                 "has_attachments": has_attachments,

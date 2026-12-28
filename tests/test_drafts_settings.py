@@ -447,14 +447,14 @@ class PopupTests(WindowTestCase):
         calls = self.go_online()
         self.window._current_folder_id = "odoo"
         self.window._display_messages([self.mail("old", 60), self.mail("older", 90)])
-        self.window._filter_entry.setText("old")
+        self.window._search_box.edit.setText("old")
         self.click_popup("new")
         calls.load_messages.assert_not_called()
         self.assertEqual(self.window._current_message_id, "old")  # It isn't in the list yet
         calls.sync_messages.call_args.kwargs["callback"](
             True, None, [self.mail("new"), self.mail("old", 60), self.mail("older", 90)], 3)
         self.assertEqual(self.selected(), "new")
-        self.assertEqual(self.window._filter_entry.text(), "")  # It would hide the message
+        self.assertEqual(self.window._search_box.edit.text(), "")  # It would hide the message
 
     def test_late_message_does_not_take_over(self):
         calls = self.go_online()

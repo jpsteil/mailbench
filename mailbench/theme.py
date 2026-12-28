@@ -268,6 +268,21 @@ def stylesheet() -> str:
         }}
         QLineEdit[search="true"] {{ background: {PANEL}; border-color: {PANEL}; border-radius: 8px; }}
         QLineEdit[search="true"]:focus {{ background: {SURFACE}; border-color: {ACCENT}; }}
+        TagBox {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px; }}
+        TagBox[active="true"] {{ border-color: {ACCENT}; }}
+        TagBox:disabled {{ background: {PANEL}; }}
+        #searchBox {{ background: {PANEL}; border: 1px solid {PANEL}; border-radius: 8px; }}
+        #searchBox[active="true"] {{ background: {SURFACE}; border-color: {ACCENT}; }}
+        TagBox QLineEdit, TagBox QLineEdit:focus {{ background: transparent; border: none; border-radius: 0px; padding: 0px 2px; }}
+        #tag {{ background: {ACCENT_PALE}; border-radius: 6px; }}
+        #tag QLabel {{ color: {ACCENT_TEXT}; }}
+        #tag QToolButton {{
+            background: transparent; color: {ACCENT_TEXT}; border: none; border-radius: 4px; padding: 0px 4px;
+        }}
+        #tag QToolButton:hover {{ background: {SELECTION}; }}
+        #searchSuggestions {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 6px; padding: 3px; }}
+        #searchSuggestions::item {{ color: {TEXT}; padding: 5px 6px; border-radius: 4px; }}
+        #searchSuggestions::item:selected {{ background: {ACCENT_PALE}; color: {TEXT}; }}
         QTextEdit, QPlainTextEdit {{ border: 1px solid {BORDER}; border-radius: 6px; padding: 3px; }}
         QTextEdit, QPlainTextEdit {{ background: {SURFACE}; }}
         QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {ACCENT}; }}

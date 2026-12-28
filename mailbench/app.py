@@ -13,7 +13,7 @@ import threading
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTreeView, QListView, QTextEdit, QLabel, QLineEdit,
+    QSplitter, QTreeView, QListView, QTextEdit, QLabel,
     QStatusBar, QMenu, QMenuBar, QMessageBox, QFrame,
     QStyledItemDelegate, QStyle, QAbstractItemView, QSizePolicy,
     QPushButton, QDialog, QFileDialog, QGridLayout, QStackedWidget,
@@ -47,6 +47,7 @@ from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
 from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.mailto import MailtoListener, needs_confirmation, parse_mailto, request_from_args, send_to_running
+from mailbench.message_search import MessageSearch
 from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import app_icon, launcher, theme
@@ -61,10 +62,11 @@ from mailbench.views.module_switcher import ModuleSwitcher
 from mailbench.views.contacts_panel import ContactsPanel
 from mailbench.views.contact_detail import ContactDetailView
 from mailbench.views.notes_view import NotesView
+from mailbench.views.search_box import SearchBox
 from mailbench.views.tasks_view import TasksView
 from mailbench.views.widgets import (
     ImagesBanner, MessageHeader, add_key, create_attachment_card, icon_button, paper_variables, parse_kerio_date,
-    style_search, update_web_view
+    update_web_view
 )
 
 
@@ -321,6 +323,7 @@ class MessageData:
         self.to_name = data.get('to_name', '')
         self.to_email = data.get('to_email', '')
         self.to_count = data.get('to_count', 0)
+        self.recipients = data.get('to_all') or f"{self.to_name}\n{self.to_email}"  # All of them, for searching
         self.subject = data.get('subject', '') or '(No Subject)'
         self.date_received = data.get('date_received', '')
         self.size = data.get('size', 0)
@@ -407,7 +410,7 @@ class MessageListModel(QAbstractListModel):
         self._messages: list[MessageData] = []
         self._message_map: dict[str, int] = {}  # item_id -> index
         self._filtered_messages: list[MessageData] = []
-        self._filter_text = ""
+        self._search = MessageSearch()
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return len(self._filtered_messages)
@@ -476,24 +479,11 @@ class MessageListModel(QAbstractListModel):
         self._message_map.clear()
         self.endResetModel()
 
-    def set_filter(self, text: str):
-        """Filter messages by text."""
-        self._filter_text = text.lower().strip()
-        self._apply_filter()
-
-    def _matches_filter(self, msg: MessageData) -> bool:
-        """Check if a message matches the current filter."""
-        return (not self._filter_text or
-                self._filter_text in msg.sender_display.lower() or
-                self._filter_text in msg.subject.lower() or
-                self._filter_text in msg.sender_email.lower() or
-                self._filter_text in msg.recipient_display.lower() or
-                self._filter_text in msg.to_email.lower())
-
-    def _apply_filter(self):
-        """Apply current filter to messages."""
+    def set_search(self, search: MessageSearch):
+        """Show only the messages that match a search."""
+        self._search = search
         self.beginResetModel()
-        self._filtered_messages = [msg for msg in self._messages if self._matches_filter(msg)]
+        self._filtered_messages = [msg for msg in self._messages if search.matches(msg)]
         self.endResetModel()
 
     def add_messages(self, messages: list[dict]):
@@ -507,7 +497,7 @@ class MessageListModel(QAbstractListModel):
                 self._messages.append(msg)
                 new_messages.append(msg)
 
-        visible = [msg for msg in new_messages if self._matches_filter(msg)]
+        visible = [msg for msg in new_messages if self._search.matches(msg)]
         if visible:
             first = len(self._filtered_messages)
             self.beginInsertRows(QModelIndex(), first, first + len(visible) - 1)
@@ -527,7 +517,7 @@ class MessageListModel(QAbstractListModel):
 
     def is_filtered(self) -> bool:
         """Check if a filter is active."""
-        return bool(self._filter_text)
+        return self._search.is_active()
 
     def get_message_at(self, index: int) -> Optional[MessageData]:
         """Get message at filtered index."""
@@ -581,7 +571,9 @@ class MessageListModel(QAbstractListModel):
             # Rebuild map for shifted indices
             for i, msg in enumerate(self._messages[idx:], start=idx):
                 self._message_map[msg.item_id] = i
-            self._apply_filter()
+            self.beginResetModel()
+            self._filtered_messages = [msg for msg in self._filtered_messages if msg.item_id != item_id]
+            self.endResetModel()
 
     def sync_incrementally(self, messages_data: list[dict], complete: bool = True) -> tuple[int, list[str]]:
         """Sync with the server's list (newest first): add, remove and update messages.
@@ -631,7 +623,9 @@ class MessageListModel(QAbstractListModel):
         self._messages = messages
         self._message_map = {msg.item_id: i for i, msg in enumerate(messages)}
 
-        target = [msg for msg in messages if self._matches_filter(msg)]
+        # A message found as unread stays when it's read, until the search changes
+        shown_ids = {msg.item_id for msg in self._filtered_messages}
+        target = [msg for msg in messages if msg.item_id in shown_ids or self._search.matches(msg)]
         target_ids = {msg.item_id for msg in target}
         rows = self._filtered_messages
 
@@ -807,20 +801,6 @@ class MessageDelegate(QStyledItemDelegate):
                 return True
 
         return super().editorEvent(event, model, option, index)
-
-
-class FilterLineEdit(QLineEdit):
-    """Line edit that emits signal when down arrow is pressed."""
-
-    downArrowPressed = Signal()
-
-    def keyPressEvent(self, event):
-        """Handle key press events."""
-        if event.key() == Qt.Key.Key_Down:
-            self.downArrowPressed.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
 
 
 class DraggableListView(QListView):
@@ -1366,9 +1346,9 @@ class MailbenchWindow(QMainWindow):
             for key, handler in (("R", self._reply), ("A", self._reply_all), ("F", self._forward)):
                 self._mail_shortcuts.append(add_key(widget, key, handler))
 
-        # Escape to clear filter
+        # Escape to clear the search
         escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        escape_shortcut.activated.connect(self._clear_filter)
+        escape_shortcut.activated.connect(self._clear_search)
 
         # Zoom shortcuts
         zoom_in_shortcut = QShortcut(QKeySequence("Ctrl+="), self)
@@ -1582,14 +1562,14 @@ class MailbenchWindow(QMainWindow):
         message_layout = QVBoxLayout(message_widget)
         message_layout.setContentsMargins(0, 10, 0, 0)
 
-        # Filter box
+        # Search box
         filter_layout = QHBoxLayout()
         filter_layout.setContentsMargins(6, 0, 10, 0)
-        self._filter_entry = FilterLineEdit()
-        self._filter_entry.textChanged.connect(self._filter_messages)
-        style_search(self._filter_entry, "Filter messages")
-        self._filter_entry.downArrowPressed.connect(self._jump_to_message_list)
-        filter_layout.addWidget(self._filter_entry)
+        self._search_box = SearchBox("Search messages", self.db.get_setting("search_favorites", ""),
+                                     lambda favorites: self.db.set_setting("search_favorites", favorites))
+        self._search_box.changed.connect(self._search_messages)
+        self._search_box.leftDown.connect(self._jump_to_message_list)
+        filter_layout.addWidget(self._search_box)
         message_layout.addLayout(filter_layout)
 
         # Message list
@@ -2396,7 +2376,7 @@ class MailbenchWindow(QMainWindow):
         self._new_ids.clear()
         self._message_model.clear()
         self._messages_by_id.clear()
-        self._filter_entry.clear()
+        self._search_box.clear()
 
         # Check folder type to determine if we show recipients (Sent/Drafts)
         folder_type = self.db.get_folder_type(account_id, folder_id)
@@ -2430,7 +2410,7 @@ class MailbenchWindow(QMainWindow):
         def on_page(messages_data, total_items):
             page, blocked = self._split_blocked_messages(messages_data)
             blocked_msgs.extend(blocked)
-            if self._message_model.rowCount() == 0 and not self._filter_entry.text():
+            if self._message_model.rowCount() == 0 and not self._message_model.is_filtered():
                 self._display_messages(page)
             else:
                 self._append_messages(page)
@@ -2469,9 +2449,9 @@ class MailbenchWindow(QMainWindow):
             self._on_message_clicked(first_index)
         self._message_list.setFocus()
 
-    def _filter_messages(self, text: str):
-        """Filter messages by search text."""
-        self._message_model.set_filter(text)
+    def _search_messages(self, search: MessageSearch):
+        """Show the messages that match the search box."""
+        self._message_model.set_search(search)
         # While loading, the status bar shows the progress instead
         if self._current_folder_id and not self._messages_loading:
             self._show_message_count()
@@ -2504,9 +2484,9 @@ class MailbenchWindow(QMainWindow):
             self._statusbar.showMessage(self._new_text)
         return shown or announce
 
-    def _clear_filter(self):
-        """Clear the filter."""
-        self._filter_entry.clear()
+    def _clear_search(self):
+        """Show all messages again."""
+        self._search_box.clear()
 
     def _jump_to_message_list(self):
         """Jump to the first message in the list when down arrow pressed in filter."""
@@ -3681,7 +3661,7 @@ class MailbenchWindow(QMainWindow):
                     self._message_list.scrollTo(index)
                     self._message_list.setFocus()
                     return True
-            self._clear_filter()  # It hides the message
+            self._clear_search()  # It hides the message
         return False
 
     def _open_folder(self, account_id: int, folder_id: str):

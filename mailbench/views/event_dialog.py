@@ -15,7 +15,7 @@ from mailbench.calendar_data import (
     DAY, FREQUENCIES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, CalendarEvent, is_custom_rule,
     format_time, make_rule, read_rule
 )
-from mailbench.views.compose import AddressLineEdit
+from mailbench.views.compose import AddressBox
 
 REMINDERS = [("None", None), ("At start", 0), ("5 minutes before", 5), ("10 minutes before", 10),
              ("15 minutes before", 15), ("30 minutes before", 30), ("1 hour before", 60),
@@ -175,7 +175,7 @@ class EventDialog(QDialog):
         self._private_check = QCheckBox("Private")
         form.addRow("Show as:", self._row(self._show_as_combo, self._private_check))
 
-        self._guests_edit = AddressLineEdit()
+        self._guests_edit = AddressBox()
         self._guests_edit.set_address_book(address_book)
         self._guests_edit.setPlaceholderText("Email addresses, separated by commas")
         form.addRow("Guests:", self._guests_edit)

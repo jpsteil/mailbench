@@ -16,6 +16,7 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Tasks** - Due dates, priorities, progress and reminders
 - **Notes** - Colored notes with search
 - **Local caching** - SQLite database for offline message access
+- **Search** - Combine sender, recipient, subject, date and other filters as tags, and save them as favorites
 - **Drag and drop** - Move messages between folders
 - **Block sender/domain** - Drag messages to block folders
 - **Message flagging** - Flag important messages
@@ -87,7 +88,7 @@ If something goes wrong, **Help > Show Log File** has the details. It never cont
 | Ctrl+0 | Reset zoom |
 | Ctrl+Enter | Send message (in compose) |
 | Delete | Delete message |
-| Escape | Clear filter / Discard compose |
+| Escape | Clear search / Discard compose |
 
 ## License
 

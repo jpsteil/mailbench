@@ -14,14 +14,14 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QSizePolicy, QFrame, QCompleter,
     QMenu, QToolButton, QApplication, QColorDialog, QInputDialog
 )
-from PySide6.QtCore import QEvent, Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal, QEventLoop, QStringListModel, QTimer, QUrl
 from PySide6.QtGui import (
     QFont, QTextCharFormat, QAction, QKeySequence, QShortcut, QTextCursor,
     QTextBlockFormat
 )
 
 from mailbench.addresses import (
-    format_address, is_valid_address, parse_email_address, separator_positions, split_addresses
+    clean_name, format_address, is_valid_address, parse_email_address, separator_positions, split_addresses
 )
 from shiboken6 import isValid
 
@@ -29,6 +29,7 @@ from mailbench import theme
 from mailbench.drafts import Draft
 from mailbench.html_safety import clean_for_quote, sanitize_html
 from mailbench.icons import set_icon
+from mailbench.views.tag_box import Tag, TagBox
 from mailbench.views.widgets import AttachmentArea, ElidedLabel, create_attachment_card, update_web_view
 
 # Check for WebEngine availability
@@ -427,10 +428,13 @@ p {{ margin: 0; padding: 0; }}
 
 
 class AddressLineEdit(QLineEdit):
-    """Line edit with email address autocomplete supporting multiple addresses.
+    """The text field of an AddressBox, with autocomplete. Can hold several addresses until the box takes them.
 
     Enter or Tab takes the highlighted suggestion, at first the top one, and gets ready for the next address.
     """
+
+    completed = Signal()  # An address was filled in
+    erasedBack = Signal()  # Backspace was pressed without text
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -465,7 +469,7 @@ class AddressLineEdit(QLineEdit):
                 priority = 3
             sorted_addrs.append((priority, addr))
 
-        sorted_addrs.sort(key=lambda x: (x[0], (x[1].get('name') or '').lower()))
+        sorted_addrs.sort(key=lambda x: (x[0], clean_name(x[1].get('name') or '').lower()))
 
         # Someone can be both a user and a contact, so list each address once, with the first name found
         names = {}
@@ -499,7 +503,9 @@ class AddressLineEdit(QLineEdit):
         if len(current_addr) >= 1:
             self._completer.setCompletionPrefix(current_addr)
             if self._completer.completionCount() > 0:
-                self._completer.complete()
+                # As wide as the whole box
+                box = self.parentWidget()
+                self._completer.complete(QRect(self.mapFrom(box, QPoint(0, 0)).x(), 0, box.width(), self.height()))
                 self._release_grab()
                 popup = self._completer.popup()
                 popup.setCurrentIndex(popup.model().index(0, 0))
@@ -538,6 +544,14 @@ class AddressLineEdit(QLineEdit):
         self.setText(start + rest)
         self._finishing = False
         self.setCursorPosition(len(start))
+        self._completer.popup().hide()
+        self.completed.emit()
+
+    def replace_text(self, text: str):
+        """Change the text without suggesting anything for it."""
+        self._finishing = True
+        self.setText(text)
+        self._finishing = False
         self._completer.popup().hide()
 
     def eventFilter(self, watched, event):
@@ -588,7 +602,119 @@ class AddressLineEdit(QLineEdit):
                 self._insert_completion(address)
                 event.accept()
                 return
+        if event.key() == Qt.Key.Key_Backspace and not self.text():
+            if not event.isAutoRepeat():  # Holding it only deletes the text
+                self.erasedBack.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+
+class AddressBox(TagBox):
+    """A field for email addresses, which become tags as soon as they are complete.
+
+    What isn't a complete address stays as text, so nothing is lost and sending can tell about it.
+    """
+
+    SHORTEST = 20
+
+    def __init__(self, parent=None):
+        super().__init__(AddressLineEdit(), parent=parent)
+        self._addresses: list[str] = []  # The ones with a tag
+        self.edit.textEdited.connect(lambda: self._collect())
+        self.edit.completed.connect(lambda: self._collect())
+        self.edit.erasedBack.connect(lambda: self._addresses and self._remove(self._addresses[-1]))
+
+    def set_address_book(self, addresses):
+        """Set the address book for autocompletion."""
+        self.edit.set_address_book(addresses)
+
+    def text(self) -> str:
+        """Get all addresses, separated by commas, and what is being typed."""
+        return ", ".join(self._addresses + split_addresses(self.edit.text()))
+
+    def setText(self, text: str):
+        """Replace everything."""
+        self._addresses = []
+        self.edit.replace_text(text or "")
+        self._collect(finish=True)
+        self._show_addresses()
+
+    def clear(self):
+        """Remove everything."""
+        self.setText("")
+
+    def _collect(self, finish: bool = False):
+        """Make tags of the addresses before the last separator, or of all."""
+        text = self.edit.text()
+        separators = separator_positions(text)
+        if not separators and not finish:
+            return
+        end = len(text) if finish else separators[-1] + 1
+        parts, rest = split_addresses(text[:end]), text[end:].lstrip()
+        complete = [part for part in parts if is_valid_address(part)]
+        if parts and not complete:
+            return
+        others = [part for part in parts if part not in complete]
+        after_cursor = len(text) - self.edit.cursorPosition()
+        # With a separator, so more can be typed after it
+        text = "".join(f"{part}, " for part in others) + rest
+        self.edit.replace_text(text)
+        self.edit.setCursorPosition(max(0, len(text) - after_cursor))
+        known = {parse_email_address(address)[1].lower() for address in self._addresses}
+        for address in complete:
+            email = parse_email_address(address)[1].lower()
+            if email not in known:
+                known.add(email)
+                self._addresses.append(format_address(*parse_email_address(address)))
+        self._show_addresses()
+
+    def _show_addresses(self):
+        tags = []
+        for address in self._addresses:
+            name, email = parse_email_address(address)
+            tag = Tag(name or email, lambda address=address: self._remove(address), self,
+                      tooltip=format_address(name, email))
+            tag.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            tag.customContextMenuRequested.connect(
+                lambda position, tag=tag, address=address: self._show_menu(address, tag.mapToGlobal(position)))
+            tag.on_double_click = lambda address=address: self._edit_address(address)
+            tags.append(tag)
+        self.set_tags(tags)
+
+    def _remove(self, address: str):
+        self._addresses.remove(address)
+        self._show_addresses()
+        self.edit.setFocus()
+
+    def _edit_address(self, address: str):
+        """Turn a tag back into text."""
+        self._collect(finish=True)  # What was being typed
+        self._addresses.remove(address)
+        self.edit.replace_text("".join(f"{part}, " for part in split_addresses(self.edit.text())) + address)
+        self._show_addresses()
+        self.edit.setFocus()
+
+    def create_menu(self, address: str) -> QMenu:
+        """Create the menu of a tag."""
+        menu = QMenu(self)
+        menu.addAction("Edit").triggered.connect(lambda: self._edit_address(address))
+        menu.addAction("Copy Address").triggered.connect(lambda: QApplication.clipboard().setText(address))
+        menu.addAction("Remove").triggered.connect(lambda: self._remove(address))
+        return menu
+
+    def _show_menu(self, address: str, position: QPoint):
+        menu = self.create_menu(address)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(position)
+
+    def eventFilter(self, watched, event):
+        """Finish the typed address when going on to another field, but not to another window or a menu."""
+        if (watched is self.edit and event.type() == QEvent.Type.FocusOut and event.reason() not in (
+                Qt.FocusReason.PopupFocusReason, Qt.FocusReason.ActiveWindowFocusReason,
+                Qt.FocusReason.MenuBarFocusReason)):
+            self._collect(finish=True)
+        return super().eventFilter(watched, event)
 
 
 class ComposeWidget(QWidget):
@@ -707,19 +833,19 @@ class ComposeWidget(QWidget):
 
         # To (with autocomplete)
         header.addWidget(QLabel("To:"), 1, 0)
-        self.to_edit = AddressLineEdit()
+        self.to_edit = AddressBox()
         self.to_edit.setPlaceholderText("recipient@example.com")
         header.addWidget(self.to_edit, 1, 1)
 
         # CC (with autocomplete)
         header.addWidget(QLabel("CC:"), 2, 0)
-        self.cc_edit = AddressLineEdit()
+        self.cc_edit = AddressBox()
         header.addWidget(self.cc_edit, 2, 1)
 
         # BCC, only for drafts that have it, as those can come from other programs
         self._bcc_label = QLabel("BCC:")
         header.addWidget(self._bcc_label, 3, 0)
-        self.bcc_edit = AddressLineEdit()
+        self.bcc_edit = AddressBox()
         header.addWidget(self.bcc_edit, 3, 1)
         self._bcc_label.hide()
         self.bcc_edit.hide()
@@ -1153,10 +1279,6 @@ class ComposeWidget(QWidget):
         focused = QApplication.focusWidget()
         if focused == self.body_edit:
             self.body_edit.paste()
-        elif focused == self.to_edit:
-            self.to_edit.paste()
-        elif focused == self.cc_edit:
-            self.cc_edit.paste()
         elif focused == self.subject_edit:
             self.subject_edit.paste()
         elif hasattr(focused, 'paste'):

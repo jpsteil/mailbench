@@ -5,8 +5,17 @@ import re
 _NEEDS_QUOTES = re.compile(r'[,;:<>@"()\[\]\\]')
 
 
+def clean_name(name: str) -> str:
+    """Remove the single quotes that Outlook puts around some names."""
+    name = name.strip()
+    while len(name) >= 2 and name[0] == name[-1] == "'":
+        name = name[1:-1].strip()
+    return name
+
+
 def format_address(name: str, email: str) -> str:
     """Format as 'Name <email>', quoting names that contain special characters."""
+    name = clean_name(name or "")
     if not name:
         return email
     if _NEEDS_QUOTES.search(name):
@@ -59,7 +68,7 @@ def parse_email_address(addr: str) -> tuple[str, str]:
     name = match.group(1).strip()
     if len(name) >= 2 and name[0] == name[-1] == '"':
         name = re.sub(r'\\(.)', r'\1', name[1:-1])
-    return (name, match.group(2).strip())
+    return (clean_name(name), match.group(2).strip())
 
 
 def is_valid_address(addr: str) -> bool:
