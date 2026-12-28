@@ -252,6 +252,8 @@ def show_link_warning(url_str: str, parent=None) -> bool:
 if HAS_WEBENGINE:
     from PySide6.QtWebEngineCore import QWebEnginePage
 
+    from mailbench.fit_images import fit_images
+
     class ExternalLinkPage(QWebEnginePage):
         """Dummy page that captures URL and opens in external browser."""
 
@@ -276,6 +278,7 @@ if HAS_WEBENGINE:
 
         def __init__(self, parent=None):
             super().__init__(parent)
+            fit_images(self)
 
         def javaScriptConsoleMessage(self, level, message, line, source):
             """Notice blocked images. Not printed, as addresses can contain the session ID."""
