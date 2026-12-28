@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,8 @@ from tests.test_review_fixes import (  # noqa: F401
 )
 
 SAVE = QMessageBox.StandardButton.Save
+# The windows in the tests have this turned off
+AUTOMATIC_CHECK = app_module.MailbenchWindow._check_for_updates
 
 
 class DraftTests(WindowTestCase):
@@ -289,6 +292,44 @@ class UpdateTests(WindowTestCase):
         self.assertIn("99.0.1", self.window._update_btn.text())
         self.window._upgrade_result = (True, "")
         self.assertIn("Restart", self.check("99.0.1")[0][0])
+
+    def check_by_itself(self, latest):
+        """Run the check that happens every hour, with an answer that takes a while."""
+        answer = threading.Event()
+        answered = []
+
+        def get_version():
+            answer.wait(5)
+            return latest
+
+        with mock.patch("mailbench.version.get_pypi_version", get_version), \
+                mock.patch.object(self.window, "after", lambda ms, callback: answered.append(callback)):
+            AUTOMATIC_CHECK(self.window)
+            spin(0.05)
+            self.assertEqual(answered, [])
+            answer.set()
+            wait(lambda: answered)
+        answered[0]()
+        return self.window._update_btn.text() if self.window._update_btn else None
+
+    def test_automatic_check(self):
+        self.assertIsNone(self.check_by_itself(__version__))
+        self.assertIsNone(self.check_by_itself(None))
+        self.assertIn("99.0.0", self.check_by_itself("99.0.0"))
+        self.assertIn("99.0.1", self.check_by_itself("99.0.1"))  # Still checks after finding one
+        self.assertIn("99.0.1", self.check_by_itself(None))
+
+    def test_automatic_check_leaves_an_upgrade_alone(self):
+        self.check_by_itself("99.0.0")
+        button = self.window._update_btn
+        button.setText("Upgrading...")
+        button.setEnabled(False)
+        self.assertEqual(self.check_by_itself("99.0.1"), "Upgrading...")
+        button.setEnabled(True)
+        self.window._upgrade_result = (False, "")  # A failed one can be tried again
+        self.assertIn("99.0.1", self.check_by_itself("99.0.1"))
+        self.window._upgrade_result = (True, "")
+        self.assertIn("99.0.1", self.check_by_itself("99.0.2"))
 
 
 class PopupTests(WindowTestCase):

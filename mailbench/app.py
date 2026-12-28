@@ -696,9 +696,10 @@ class MessageDelegate(QStyledItemDelegate):
         self._font = font
         self._bold_font = theme.scaled_font(font, bold=True)
         self._small_font = theme.scaled_font(font, -1)
+        self._small_bold_font = theme.scaled_font(font, -1, bold=True)
         self._heading_font = theme.scaled_font(font, -1, bold=True)
         self._line = QFontMetrics(self._bold_font).height()
-        self._small_line = QFontMetrics(self._small_font).height()
+        self._small_line = QFontMetrics(self._small_bold_font).height()
         self._row_height = max(self.AVATAR, self._line + self._small_line + 3) + 18
         self._heading_height = QFontMetrics(self._heading_font).height() + 16
 
@@ -736,7 +737,8 @@ class MessageDelegate(QStyledItemDelegate):
             painter.drawText(QRect(left, option.rect.top(), right - left, self._heading_height - 4),
                              align.AlignLeft | align.AlignBottom, index.data(MessageListModel.HEADING_ROLE))
 
-        theme.draw_row(painter, QRectF(rect).adjusted(self.SIDE, 1, -self.SIDE, -1), is_selected, is_hovered)
+        area = QRectF(rect).adjusted(self.SIDE, 1, -self.SIDE, -1)
+        theme.draw_row(painter, area, is_selected, is_hovered, marked=not msg.is_read)
 
         # Sender (or Recipient for Sent/Drafts folders)
         if self._show_recipients:
@@ -755,7 +757,7 @@ class MessageDelegate(QStyledItemDelegate):
             painter.drawLine(text_left, rect.bottom(), right, rect.bottom())
 
         # Date
-        painter.setFont(self._small_font)
+        painter.setFont(self._small_font if msg.is_read else self._small_bold_font)
         painter.setPen(QColor(theme.MUTED if msg.is_read else theme.ACCENT_TEXT))
         date_width = painter.fontMetrics().horizontalAdvance(msg.date_display)
         painter.drawText(QRect(right - date_width, top, date_width, self._line),
@@ -778,7 +780,8 @@ class MessageDelegate(QStyledItemDelegate):
                 icons_left = icon_area.left() - 4
 
         self._draw_line(painter, QRect(text_left, top + self._line + 3, icons_left - 4 - text_left, self._small_line),
-                        msg.subject, self._small_font, theme.MUTED if msg.is_read else theme.TEXT)
+                        msg.subject, self._small_font if msg.is_read else self._small_bold_font,
+                        theme.MUTED if msg.is_read else theme.TEXT)
         painter.restore()
 
     @staticmethod
@@ -3835,28 +3838,23 @@ class MailbenchWindow(QMainWindow):
         )
 
     def _check_for_updates(self):
-        """Check for updates in background."""
-        # Skip if we already found an update
-        if self._available_version:
-            return
-
-        from mailbench.version import get_pypi_version, is_newer_version, __version__ as installed_version
+        """Check for updates in the background, and offer a new version with a button."""
+        from mailbench.version import get_pypi_version, is_newer_version
 
         def do_check():
-            try:
-                latest = get_pypi_version()
-                if latest and is_newer_version(latest, installed_version):
-                    self._available_version = latest
-            except Exception:
-                pass
+            latest = get_pypi_version()
+            self.after(0, lambda: on_checked(latest))
 
-        def on_done():
-            if self._available_version and not self._update_btn:
+        def on_checked(latest):
+            upgraded = self._upgrade_result and self._upgrade_result[0]
+            upgrading = self._update_btn and not self._update_btn.isEnabled()
+            if upgraded or upgrading or not latest:
+                return
+            if is_newer_version(latest, self._available_version or __version__):
+                self._available_version = latest
                 self._show_update_button()
 
-        thread = threading.Thread(target=do_check, daemon=True)
-        thread.start()
-        QTimer.singleShot(3000, on_done)
+        threading.Thread(target=do_check, daemon=True).start()
 
     def check_for_updates_now(self, parent=None):
         """Check for updates because the user asked for it, and always tell the result."""

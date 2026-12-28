@@ -44,6 +44,7 @@ _COLORS = {
     "SCROLL_HOVER": ("#a3a8b0", "#73777f"),
     "OTHER_MONTH": ("#fafbfc", "#25262a"),
     "TODAY_FILL": ("#eff5fe", "#242c3a"),
+    "MARKED": ("#f1f6fe", "#232b38"),  # Unread messages
     "NOTE": ("#ffffff", "#303136"),  # Card without a color
 }
 _NOTES_DARK = {"Yellow": "#574c1e", "Pink": "#5a3040", "Green": "#2c4a2f", "Blue": "#28405f"}
@@ -92,6 +93,7 @@ def _mixed_colors(theme: str) -> dict:
         "SCROLL_HOVER": _mix(c["BORDER"], c["TEXT"], 0.35),
         "OTHER_MONTH": _mix(c["SURFACE"], c["PANEL"], 0.6),
         "TODAY_FILL": _mix(c["SURFACE"], c["ACCENT_PALE"], 0.5),
+        "MARKED": _mix(c["SURFACE"], c["ACCENT_PALE"], 0.35),
         "NOTE": _mix(c["PANEL"], c["LINE"], 0.35),
     }
 
@@ -382,9 +384,13 @@ def draw_avatar(painter: QPainter, area: QRectF, name: str, key: str = ""):
     painter.restore()
 
 
-def draw_row(painter: QPainter, area: QRectF, selected: bool, hovered: bool):
-    """Paint the rounded background of a selected or hovered row."""
-    if selected or hovered:
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(ACCENT_PALE if selected else HOVER))
-        painter.drawRoundedRect(area, 7, 7)
+def draw_row(painter: QPainter, area: QRectF, selected: bool, hovered: bool, marked: bool = False):
+    """Paint the rounded background of a selected or hovered row. A marked one has a color and a bar in front."""
+    if not (selected or hovered or marked):
+        return
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(ACCENT_PALE if selected else HOVER if hovered else MARKED))
+    painter.drawRoundedRect(area, 7, 7)
+    if marked:
+        painter.setBrush(QColor(ACCENT_TEXT))
+        painter.drawRoundedRect(QRectF(area.left(), area.top() + 7, 4, area.height() - 14), 2, 2)

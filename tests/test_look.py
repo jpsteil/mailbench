@@ -140,6 +140,23 @@ class MailViewTests(WindowTestCase):
         QTest.mouseClick(self.list.viewport(), Qt.MouseButton.LeftButton, pos=rect.bottomLeft() + QPoint(80, -20))
         self.assertEqual(self.fetch.call_args.args[1], "C")
 
+    def test_unread_messages_are_marked(self):
+        def colors(row):  # In front of the circle, and behind the text
+            area = self.window._message_delegate.message_rect(self.list.visualRect(self.model.index(row)), self.model.index(row))
+            image = self.list.viewport().grab().toImage()
+            scale = image.devicePixelRatio()
+            return [image.pixelColor(int(x * scale), int(area.center().y() * scale)).name()
+                    for x in (area.left() + 8, area.right() - 9)]
+
+        self.model.update_message("A", is_read=False)
+        self.model.update_message("B", is_read=True)
+        spin(0.05)
+        self.assertEqual(colors(0), [theme.ACCENT_TEXT, theme.MARKED])
+        self.assertEqual(colors(1), [theme.SURFACE, theme.SURFACE])
+        self.model.update_message("A", is_read=True)
+        spin(0.05)
+        self.assertEqual(colors(0), [theme.SURFACE, theme.SURFACE])
+
     def test_flag_click(self):
         with mock.patch.object(self.window.sync_manager, "set_flag") as set_flag:
             for row in (0, 1):  # With and without a heading
@@ -832,6 +849,7 @@ class MailViewTests(WindowTestCase):
             for text, background, least in (
                 (theme.TEXT, theme.SURFACE, 7), (theme.TEXT, theme.ACCENT_PALE, 4.5), (theme.TEXT, theme.SELECTION, 4.5),
                 (theme.TEXT, theme.DROP, 4.5), (theme.MUTED, theme.PANEL, 4.5), (theme.MUTED, theme.ACCENT_PALE, 4),
+                (theme.TEXT, theme.MARKED, 7), (theme.ACCENT_TEXT, theme.MARKED, 4.5),
                 (theme.ACCENT_TEXT, theme.ACCENT_PALE, 4), (theme.DANGER, theme.DANGER_PALE, 4.5),
                 (theme.BANNER_TEXT, theme.BANNER, 4.5), ("#ffffff", theme.ACCENT, 4.5),
                 # The lines, which are hard to see in the usual dark colors
