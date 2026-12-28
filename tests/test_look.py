@@ -546,16 +546,16 @@ class MailViewTests(WindowTestCase):
     def test_addresses_are_suggested_once(self):
         field, popup, press = self.address_field()
         field.set_address_book([
-            {"name": "Derick K", "email": "Derick@x.com", "type": "contact"},
-            {"name": "Derick Kling", "email": "derick@x.com", "type": "user"},
-            {"name": "", "email": "kling@x.com", "type": "user"},
-            {"name": "Eve Kling", "email": "kling@x.com ", "type": "recent"},
-            {"name": "No Kling", "email": "", "type": "contact"},
+            {"name": "Martin K", "email": "Martin@x.com", "type": "contact"},
+            {"name": "Martin Brandt", "email": "martin@x.com", "type": "user"},
+            {"name": "", "email": "brandt@x.com", "type": "user"},
+            {"name": "Eve Brandt", "email": "brandt@x.com ", "type": "recent"},
+            {"name": "No Brandt", "email": "", "type": "contact"},
         ])
-        press(*"kling")
+        press(*"brandt")
         model = popup.model()
         self.assertEqual([model.index(row, 0).data() for row in range(model.rowCount())],
-                         ["Eve Kling <kling@x.com>", "Derick Kling <derick@x.com>"])
+                         ["Eve Brandt <brandt@x.com>", "Martin Brandt <martin@x.com>"])
         self.window._compose_widget._closing = True
 
     def test_company_addresses_are_suggested(self):
@@ -568,7 +568,7 @@ class MailViewTests(WindowTestCase):
                                  {"id": "g", "name": "Contacts", "type": "FContact", "subType": "FSubGalContacts"}]}
             if method == "Contacts.get":
                 self.assertEqual(params["folderIds"], ["g"])
-                return {"list": [contact("techstaff", "techstaff@x.com"), contact("Sales", "sales@x.com", "deals@x.com"),
+                return {"list": [contact("helpers", "helpers@x.com"), contact("Sales", "sales@x.com", "deals@x.com"),
                                  contact("No address")]}
             return {}
 
@@ -580,10 +580,10 @@ class MailViewTests(WindowTestCase):
         wait(lambda: self.window._address_book)
         field, popup, press = self.address_field()
         self.window._compose_widget.set_address_book(self.window._address_book)
-        press(*"techst", Qt.Key.Key_Return)
-        self.assertEqual(field.text(), "techstaff <techstaff@x.com>")
+        press(*"helpe", Qt.Key.Key_Return)
+        self.assertEqual(field.text(), "helpers <helpers@x.com>")
         self.assertEqual([entry["email"] for entry in self.window._address_book],
-                         ["techstaff@x.com", "sales@x.com", "deals@x.com"])
+                         ["helpers@x.com", "sales@x.com", "deals@x.com"])
         self.window._compose_widget._closing = True
 
     def test_other_addresses_load_without_company_ones(self):

@@ -476,7 +476,7 @@ class AddressLineEdit(QLineEdit):
 
     def set_address_book(self, addresses):
         """Set the address book for autocompletion."""
-        # Sort: users (QLF) the user wrote to first, then the rest of the company, then contacts, then recent
+        # Sort: users the user wrote to first, then the rest of the company, then contacts, then recent
         sorted_addrs = []
         for addr in addresses:
             addr_type = addr.get('type', '')
