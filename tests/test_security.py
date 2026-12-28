@@ -13,7 +13,7 @@ import shiboken6
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from mailbench import app as app_module
-from mailbench.html_safety import clean_for_quote, name_papers, sanitize_html
+from mailbench.html_safety import clean_for_quote, link_addresses, name_papers, sanitize_html
 from mailbench.kerio_client import KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager, image_name
 from tests.test_review_fixes import WindowTestCase, destroy, qapp, spin, tearDownModule, wait  # noqa: F401
 
@@ -214,6 +214,55 @@ class QuotedCommentTests(WindowTestCase):
             content = mail["displayableParts"][0]["content"]
             self.assertIn("Ann", content)
             self.assertEqual(content.count("cid:"), 2)
+
+
+class AddressTests(unittest.TestCase):
+    def test_addresses_become_links(self):
+        for text, address, before, after in (
+            ("https://youtu.be/7c_I?is=9__Wd", "https://youtu.be/7c_I?is=9__Wd", "", ""),
+            ("<p>See https://x.com/?a=1&amp;b=2.</p>", "https://x.com/?a=1&amp;b=2", "<p>See ", ".</p>"),
+            ("(Link:http://x.com/a_(b)), ok", "http://x.com/a_(b)", "(Link:", "), ok"),
+            ("&lt;https://x.com&gt; a &lt; b", "https://x.com", "&lt;", "&gt; a &lt; b"),
+            ("<a name=x>https://x.com</a>", "https://x.com", "<a name=x>", "</a>"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(link_addresses(text), f'{before}<a href="{address}">{address}</a>{after}')
+        self.assertEqual(link_addresses("www.x.com!"), '<a href="https://www.x.com">www.x.com</a>!')
+
+    def test_everything_else_stays(self):
+        for html in ('<a href="https://x.com">https://x.com <b>www.y.com</b></a>', "<title>https://x.com</title>",
+                     '<img src="https://x.com/a.png" alt="https://x.com">', "<!-- https://x.com -->", "https:// x",
+                     "me@www.x.com", '<img alt="https://x.com\' x', "<a title=don't href=q><b>https://x.com</b></a>",
+                     "a &nbsp; &copy; b"):
+            with self.subTest(html):
+                self.assertEqual(link_addresses(html), html)
+
+    def test_long_text_is_quick(self):
+        start = time.monotonic()
+        link_addresses("https://x" + ")" * 100000 + '<a "' * 50000)
+        self.assertLess(time.monotonic() - start, 2)
+
+
+class LinkClickTests(WindowTestCase):
+    def test_plain_address_opens(self):
+        self.window.show()
+        for body_type in ("text", "html"):
+            with self.subTest(body_type), mock.patch.object(app_module, "show_link_warning", return_value=False) as asked:
+                self.window._preview_body.setHtml(
+                    app_module.display_text("https://x.com/a", "S") if body_type == "text"
+                    else app_module.display_html("<div>https://x.com/a</div>", "S", False)[0])
+                view = self.window._preview_body
+                clicked = []
+
+                def click():
+                    view.page().runJavaScript(
+                        "(() => { const a = document.querySelector('a'); if (a) a.click(); return !!a; })()",
+                        1, clicked.append)
+                    spin(0.2)
+                    return asked.called
+
+                wait(click)
+                self.assertEqual(asked.call_args.args[0], "https://x.com/a")
 
 
 class PaperTests(unittest.TestCase):

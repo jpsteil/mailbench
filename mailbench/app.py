@@ -51,7 +51,7 @@ from mailbench.new_mail import NewMailPopups
 from mailbench.opened_files import OpenedFiles
 from mailbench import app_icon, launcher, theme
 from mailbench.dialogs.headers_dialog import HeadersDialog
-from mailbench.html_safety import block_remote_images, name_papers, sanitize_html, with_content_policy
+from mailbench.html_safety import block_remote_images, link_addresses, name_papers, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
 from mailbench.quoted_text import FOLD_STYLE, fold_quotes, text_to_html
 from mailbench.version import __version__
@@ -75,7 +75,7 @@ def display_html(body: str, subject: str, allow_images: bool, fold: bool = True)
     """Prepare a received HTML body for display.
 
     Returns (html, whether remote images were blocked). Without fold, the
-    quoted messages and the fonts are left as they are, for QTextEdit.
+    quoted messages, web addresses and fonts are left as they are, for QTextEdit.
     """
     body = sanitize_html(body)
     blocked = False
@@ -84,7 +84,7 @@ def display_html(body: str, subject: str, allow_images: bool, fold: bool = True)
         body = block_remote_images(body)
         blocked = body != original
     if fold:
-        body, rules = name_papers(fold_quotes(body, subject))
+        body, rules = name_papers(link_addresses(fold_quotes(body, subject)))
         rules += " :root {" + "".join(f" {name}: {color};" for name, color in paper_variables().items()) + " }"
         body = with_content_policy(with_style(body, rules), allow_images)
     return body, blocked
@@ -106,7 +106,7 @@ def with_style(body: str, rules: str = "") -> str:
 def display_text(body: str, subject: str) -> str:
     """Convert a received plain text body to HTML for display."""
     return with_style("<div style='white-space: pre-wrap; overflow-wrap: anywhere;'>"
-                      f"{text_to_html(body, subject)}</div>")
+                      f"{link_addresses(text_to_html(body, subject))}</div>")
 
 
 def detect_homograph(domain: str) -> tuple[bool, str]:

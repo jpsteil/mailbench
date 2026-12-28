@@ -143,6 +143,59 @@ def clean_for_quote(html: str) -> str:
     return cleaned if cleaned == html else sanitize_html(cleaned)
 
 
+# A web address in text. Quotes and angle brackets end it.
+_ADDRESS = re.compile(r"""(?<![\w@./-])(?:https?://(?=\w)|www\.(?=[\w-]+\.\w))[^\s<>"“”«»\u200b]{1,4000}""", re.IGNORECASE)
+_LINK_TAG = re.compile(r"<(/?)a\b([^>]*)", re.IGNORECASE)
+_BRACKETS = {")": "(", "]": "[", "}": "{"}
+
+
+def _link_address(match) -> str:
+    """Make a link of a web address, without the punctuation of the sentence around it."""
+    address = match.group()
+    while address[-1] in ".,;:!?'’*|" or address.count(address[-1]) > address.count(
+            _BRACKETS.get(address[-1], address[-1])):
+        address = address[:-1]
+    target = address if "://" in address else "https://" + address
+    rest = match.group()[len(address):]
+    return (f'<a href="{html_module.escape(target)}">{html_module.escape(address, quote=False)}</a>'
+            f"{html_module.escape(rest, quote=False)}")
+
+
+def link_addresses(html: str) -> str:
+    """Make links of the web addresses in the text of cleaned HTML. Only for display."""
+    result = []
+    in_link = in_title = False
+    position = 0
+
+    def add_text(text):
+        nonlocal in_link
+        if "<" in text:  # Not a complete tag, so this may not be text
+            for closing, attributes in _LINK_TAG.findall(text):
+                in_link = not closing
+        elif not in_link and not in_title and _ADDRESS.search(text):
+            pieces, end = [], 0
+            text = html_module.unescape(text)
+            for match in _ADDRESS.finditer(text):
+                pieces += [html_module.escape(text[end:match.start()], quote=False), _link_address(match)]
+                end = match.end()
+            text = "".join(pieces) + html_module.escape(text[end:], quote=False)
+        result.append(text)
+
+    for match in _TAG_OR_COMMENT.finditer(html):
+        if match.start() > position:
+            add_text(html[position:match.start()])
+        position = match.end()
+        tag = match.group()
+        result.append(tag)
+        link = _LINK_TAG.match(tag)
+        if link:  # Without an address, it only marks a place
+            in_link = not link.group(1) and re.search(r"\bhref\b", link.group(2), re.IGNORECASE) is not None
+        elif re.match(r"<(?:/?title|/head|body)\b", tag, re.IGNORECASE):
+            in_title = tag[:6].lower() == "<title"
+    add_text(html[position:])
+    return "".join(result)
+
+
 def _sanitize_once(html: str) -> str:
 
     # Remove dangerous tags completely (including contents for script/style)
