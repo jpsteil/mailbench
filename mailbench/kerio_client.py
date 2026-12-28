@@ -405,6 +405,12 @@ class KerioSession:
 
 
 
+_SPECIAL_FOLDERS = {"FSubInbox": "inbox", "FSubSentItems": "sent", "FSubDrafts": "drafts",
+                    "FSubDeletedItems": "trash", "FSubJunkEmail": "junk"}
+_STANDARD_NAMES = {"inbox", "sent", "sent items", "sent mail", "sent messages", "drafts", "deleted items",
+                   "deleted messages", "trash", "junk", "junk e-mail", "junk email", "spam", "outbox", "quarantine"}
+
+
 class KerioError(Exception):
     """Kerio API error."""
     SESSION_EXPIRED = -32001
@@ -551,6 +557,12 @@ class SyncManager:
 
     def get_folder_type(self, folder: Dict) -> str:
         """Determine folder type from Kerio folder data."""
+        special = _SPECIAL_FOLDERS.get(folder.get("subType"))
+        if special:
+            return special
+        # The server says that it's an ordinary one, so "Presentations" isn't for sent messages
+        if folder.get("subType") == "FSubNone" and folder.get("name", "").lower() not in _STANDARD_NAMES:
+            return "custom"
         # Kerio provides a 'type' or we can infer from name
         folder_type = folder.get("type", "").lower()
         name_lower = folder.get("name", "").lower()
@@ -1030,9 +1042,20 @@ class SyncManager:
 
         self.executor.submit(do_set_flag)
 
+    def _move_mail(self, session, item_id: str, folder_id: str, on_new_id: Optional[Callable] = None):
+        """Move a message. Calls on_new_id with the ID it has in the other folder, if the server tells."""
+        result = self._check_errors(session.call("Mails.move", {"ids": [item_id], "folder": folder_id}) or {})
+        moved = result.get("result") or []
+        new_id = moved[0].get("id") if moved and isinstance(moved[0], dict) else None
+        if new_id and on_new_id:
+            self._ui_callback(on_new_id, new_id)
+
     def delete_message(self, account_id: int, item_id: str, hard_delete: bool = False,
-                       callback: Optional[Callable] = None):
-        """Delete a message. If hard_delete=True, permanently delete; otherwise move to trash."""
+                       callback: Optional[Callable] = None, on_new_id: Optional[Callable] = None):
+        """Delete a message. If hard_delete=True, permanently delete; otherwise move to trash.
+
+        If it was moved, on_new_id gets its new ID before the callback runs.
+        """
         def do_delete():
             try:
                 session = self.pool.get_session(account_id)
@@ -1053,10 +1076,7 @@ class SyncManager:
                             break
 
                     if trash_folder:
-                        session.call("Mails.move", {
-                            "ids": [item_id],
-                            "folder": trash_folder["folder_id"]
-                        })
+                        self._move_mail(session, item_id, trash_folder["folder_id"], on_new_id)
                     else:
                         # No trash folder found, just remove
                         session.call("Mails.remove", {"ids": [item_id]})
@@ -1074,8 +1094,8 @@ class SyncManager:
         self.executor.submit(do_delete)
 
     def move_message(self, account_id: int, item_id: str, target_folder_id: str,
-                     callback: Optional[Callable] = None):
-        """Move a message to a different folder."""
+                     callback: Optional[Callable] = None, on_new_id: Optional[Callable] = None):
+        """Move a message to a different folder. on_new_id gets its new ID before the callback runs."""
         def do_move():
             try:
                 session = self.pool.get_session(account_id)
@@ -1084,10 +1104,7 @@ class SyncManager:
                     return
 
                 # Move message to target folder
-                self._check_errors(session.call("Mails.move", {
-                    "ids": [item_id],
-                    "folder": target_folder_id
-                }))
+                self._move_mail(session, item_id, target_folder_id, on_new_id)
 
                 self._ui_callback(callback, True, None)
 
@@ -1585,7 +1602,7 @@ class SyncManager:
                 for folder in folders:
                     name = folder.get("name", "").lower()
                     folder_type = folder.get("type", "").lower()
-                    if folder_type == "fjunk" or "junk" in name or "spam" in name:
+                    if folder_type == "fjunk" or self.get_folder_type(folder) == "junk":
                         self._ui_callback(callback, True, None, folder.get("id"))
                         return
 
@@ -2001,6 +2018,32 @@ class SyncManager:
         """Delete a folder of tasks or notes with its items, but not its subfolders."""
         self._run_call(account_id, callback, lambda session: self._check_errors(
             session.call("Folders.removeByType", {"ids": [folder_id]})))
+
+    def delete_mail_folder(self, account_id: int, folder_id: str, trash_id: str, callback: Callable):
+        """Delete a mail folder, after moving its messages to the trash.
+
+        The server would delete the messages and subfolders with it, so it must be empty.
+        """
+        def work(session):
+            if any(f.get("parentId") == folder_id for f in session.call("Folders.get").get("list", [])):
+                raise KerioError("It has other folders in it. Delete those first.")
+            previous = None
+            while True:
+                result = session.call("Mails.get", {
+                    "folderIds": [folder_id], "query": {"fields": ["id"], "start": 0, "limit": 500}})
+                ids = [mail["id"] for mail in result.get("list") or []]
+                if not ids:
+                    if result.get("totalItems"):
+                        raise KerioError("Its messages could not be read")
+                    break
+                if ids == previous:
+                    raise KerioError("Its messages could not be moved to the trash")
+                self._check_errors(session.call("Mails.move", {"ids": ids, "folder": trash_id}))
+                previous = ids
+            self._check_errors(session.call("Folders.removeByType", {"ids": [folder_id]}))
+            self.db.clear_messages(account_id, folder_id)
+
+        self._run_call(account_id, callback, work)
 
     # interface is "Tasks" or "Notes", which have the same methods
 

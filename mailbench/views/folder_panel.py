@@ -170,7 +170,7 @@ class FolderPanel(QWidget):
         item = QStandardItem(name)
         item.setData(unread_count, COUNT_ROLE)
         item.setData(("folder", account_id, folder_id, name), Qt.ItemDataRole.UserRole)
-        item.setData(get_folder_icon(name), ICON_ROLE)
+        item.setData(get_folder_icon(name) if is_base_folder else "folder", ICON_ROLE)
         parent.appendRow(item)
         self._folder_items[key] = item
 
@@ -201,6 +201,9 @@ class FolderPanel(QWidget):
             self._tree.setCurrentIndex(index)
             self._tree.open_folder = (account_id, folder_id)
 
+    def has_folder(self, account_id: int, folder_id: str) -> bool:
+        return f"{account_id}:{folder_id}" in self._folder_items
+
     def update_unread_count(self, account_id: int, folder_id: str, count: int):
         key = f"{account_id}:{folder_id}"
         if key in self._folder_items:
@@ -225,6 +228,8 @@ class FolderPanel(QWidget):
                         self._tree.mapToGlobal(position),
                         data[1], data[2], data[3]
                     )
+                elif self._current_account_id is not None:  # The account or the "Folders" group
+                    self.contextMenuRequested.emit(self._tree.mapToGlobal(position), self._current_account_id, "", "")
 
     def set_folders_expanded(self, expanded: bool):
         if self._folders_group:

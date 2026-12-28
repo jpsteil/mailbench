@@ -140,6 +140,10 @@ _SVG_FILE = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill=
 
 _SVG_HEADERS = _SVG_FILE.replace('</svg>', '<line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>')
 
+_SVG_PRINT = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <polyline points="6 9 6 3 18 3 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="7"/>
+</svg>'''
+
 _SVG_IMAGE = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
   <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>
 </svg>'''
@@ -211,6 +215,7 @@ _ICONS = {
     'attachment': _SVG_ATTACHMENT,
     'file': _SVG_FILE,
     'headers': _SVG_HEADERS,
+    'print': _SVG_PRINT,
     'image': _SVG_IMAGE,
     'more': _SVG_MORE,
     'previous': _SVG_MORE.replace('6 9 12 15 18 9', '15 6 9 12 15 18'),

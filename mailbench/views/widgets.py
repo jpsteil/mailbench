@@ -397,15 +397,26 @@ class AttachmentArea(QWidget):
         self.count = QLabel()
         self.count.setStyleSheet("font-weight: 600;")
         theme.set_role(self.count, "muted")
-        layout.addWidget(self.count)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self.count)
+        self._on_save_all: Optional[Callable] = None
+        self.save_all_button = QPushButton("Save All...")
+        self.save_all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.save_all_button.clicked.connect(lambda: self._on_save_all())
+        row.addWidget(self.save_all_button)
+        row.addStretch(1)
+        layout.addLayout(row)
         self.grid = AttachmentGrid()
         layout.addWidget(self.grid)
         self.hide()
 
-    def set_cards(self, cards: list[QWidget], keep_position: bool = False):
+    def set_cards(self, cards: list[QWidget], keep_position: bool = False, on_save_all: Optional[Callable] = None):
         """Show cards from create_attachment_card, in place of the current ones."""
         self.count.setText(f"{len(cards)} attachments")
         self.count.setVisible(len(cards) > 1)
+        self._on_save_all = on_save_all
+        self.save_all_button.setVisible(len(cards) > 1 and on_save_all is not None)
         self.grid.set_cards(cards, keep_position)
         self.setVisible(bool(cards))
 
@@ -449,10 +460,10 @@ class ButtonRow(QWidget):
 class MessageHeader(QWidget):
     """The actions, subject, sender and recipients above an email. The last action is to delete it.
 
-    headers_action gets an icon at the far right.
+    print_action and headers_action get an icon at the far right.
     """
 
-    def __init__(self, actions: list[QAction], headers_action: QAction, parent=None):
+    def __init__(self, actions: list[QAction], print_action: QAction, headers_action: QAction, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 4)
@@ -463,6 +474,7 @@ class MessageHeader(QWidget):
         row = QHBoxLayout()
         row.setSpacing(6)
         row.addWidget(self.buttons, 1)
+        row.addWidget(icon_button(print_action))
         self.headers_button = icon_button(headers_action)
         row.addWidget(self.headers_button)
         layout.addLayout(row)

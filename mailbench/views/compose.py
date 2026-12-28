@@ -25,7 +25,7 @@ from mailbench.addresses import (
 )
 from shiboken6 import isValid
 
-from mailbench import theme
+from mailbench import spelling, theme
 from mailbench.drafts import Draft
 from mailbench.html_safety import clean_for_quote, sanitize_html
 from mailbench.icons import set_icon
@@ -115,8 +115,9 @@ if HAS_WEBENGINE:
         # Must be an int for runJavaScript
         _SCRIPT_WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value
 
-        def __init__(self, parent=None, font_size=12, allow_remote_images=True):
+        def __init__(self, parent=None, font_size=12, allow_remote_images=True, on_add_word=None):
             super().__init__(parent)
+            self._on_add_word = on_add_word  # Gets a word for the user's dictionary
             self._font_size = font_size
             self._html_content = ""
             self._ready = False
@@ -188,6 +189,26 @@ p {{ margin: 0; padding: 0; }}
                 self._html_content = ""
             if self.hasFocus():
                 self.setFocus()
+
+        def contextMenuEvent(self, event):
+            self.make_context_menu().popup(event.globalPos())
+
+        def make_context_menu(self) -> QMenu:
+            """Create the menu for the last right click. It starts with corrections for a misspelled word."""
+            menu = self.createStandardContextMenu()
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            request = self.lastContextMenuRequest()
+            word = request.misspelledWord() if request else ""
+            if word and self._on_add_word:
+                suggestions = request.spellCheckerSuggestions()
+                actions = menu.actions()
+                following = next((a for a in actions if a.text() not in suggestions), None)
+                add = QAction(f"Add “{word}” to Dictionary", menu)
+                add.triggered.connect(lambda: self._on_add_word(word))
+                menu.insertAction(following, add)
+                if not (following and following.isSeparator()):
+                    menu.insertSeparator(following)
+            return menu
 
         def _run_js(self, script, callback=None):
             """Run a script in the editor's own world, out of reach of the content."""
@@ -730,8 +751,10 @@ class ComposeWidget(QWidget):
 
     def __init__(self, parent, db, sync_manager, account_id=None,
                  reply_to=None, forward=None, draft=None, attachments=None, signature=None,
-                 font_size=12, zoom=100, default_attach_dir=None, prefill=None):
+                 font_size=12, zoom=100, default_attach_dir=None, prefill=None, outbox=None, restored=None):
+        """Without an outbox, messages are sent right away. restored is a message that it gave back."""
         super().__init__(parent)
+        self._outbox = outbox
         self.db = db
         self.sync_manager = sync_manager
         self.account_id = account_id
@@ -754,6 +777,8 @@ class ComposeWidget(QWidget):
         # Quoted content comes from someone else, so be careful with its images
         quoted = reply_to or forward or draft
         self._allow_remote_images = not quoted or quoted.get('allow_remote_images', False)
+        if restored:
+            self._allow_remote_images = restored['editor']['allow_remote_images']
 
         self._create_ui()
         self._setup_shortcuts()
@@ -766,6 +791,8 @@ class ComposeWidget(QWidget):
             self._add_received_files(forward.get('attachments') or [])
         elif draft:
             self._setup_draft(draft)
+        elif restored:
+            self._setup_restored(restored)
         else:
             # New message - insert signature
             self._setup_new_message(prefill or {})
@@ -773,7 +800,8 @@ class ComposeWidget(QWidget):
         # Store initial state for change detection
         if not self._use_webengine:
             self.body_edit.document().setModified(False)
-        self._initial_state = self._get_current_state()
+        # What comes from the outbox is only here, so all of it counts as changed
+        self._initial_state = None if restored else self._get_current_state()
 
         self._draft_timer = QTimer(self)
         self._draft_timer.setInterval(self.AUTOSAVE_MS)
@@ -840,9 +868,17 @@ class ComposeWidget(QWidget):
         # CC (with autocomplete)
         header.addWidget(QLabel("CC:"), 2, 0)
         self.cc_edit = AddressBox()
-        header.addWidget(self.cc_edit, 2, 1)
+        cc_row = QHBoxLayout()
+        cc_row.setSpacing(6)
+        cc_row.addWidget(self.cc_edit, 1)
+        self._bcc_btn = QPushButton("BCC")
+        self._bcc_btn.setToolTip("Send copies that the other recipients don't see (Ctrl+Shift+B)")
+        self._bcc_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Tab goes from CC to the subject
+        self._bcc_btn.clicked.connect(self._add_bcc)
+        cc_row.addWidget(self._bcc_btn, 0, Qt.AlignmentFlag.AlignTop)
+        header.addLayout(cc_row, 2, 1)
 
-        # BCC, only for drafts that have it, as those can come from other programs
+        # BCC, shown when it's needed
         self._bcc_label = QLabel("BCC:")
         header.addWidget(self._bcc_label, 3, 0)
         self.bcc_edit = AddressBox()
@@ -1034,7 +1070,8 @@ class ComposeWidget(QWidget):
         # Use base font size for content, apply zoom separately for display only
         if HAS_WEBENGINE:
             self.body_edit = WebEngineEditor(
-                font_size=self._font_size, allow_remote_images=self._allow_remote_images
+                font_size=self._font_size, allow_remote_images=self._allow_remote_images,
+                on_add_word=lambda word: spelling.add_word(self.db, word)
             )
             self.body_edit.setZoomFactor(self._zoom)  # Zoom is display-only
             update_web_view(self.body_edit)
@@ -1098,6 +1135,13 @@ class ComposeWidget(QWidget):
         send_shortcut.triggered.connect(self._send)
         self.addAction(send_shortcut)
 
+        # Ctrl+Shift+B for BCC
+        bcc_shortcut = QAction(self)
+        bcc_shortcut.setShortcut(QKeySequence("Ctrl+Shift+B"))
+        bcc_shortcut.setShortcutContext(context)
+        bcc_shortcut.triggered.connect(self._add_bcc)
+        self.addAction(bcc_shortcut)
+
         # Escape to discard
         esc_shortcut = QAction(self)
         esc_shortcut.setShortcut(QKeySequence("Escape"))
@@ -1109,6 +1153,19 @@ class ComposeWidget(QWidget):
         back = QShortcut(QKeySequence("Shift+Tab"), self.body_edit)
         back.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         back.activated.connect(lambda: self.subject_edit.setFocus(Qt.FocusReason.BacktabFocusReason))
+
+    def _show_bcc(self, bcc: str):
+        """Fill in the BCC field, which is hidden without this."""
+        self.bcc_edit.setText(bcc)
+        self._bcc_label.show()
+        self.bcc_edit.show()
+        self._bcc_btn.hide()
+
+    def _add_bcc(self):
+        """Let the user type BCC recipients."""
+        if self.bcc_edit.isHidden():
+            self._show_bcc('')
+        self.bcc_edit.setFocus()
 
     def _toggle_bold(self):
         """Toggle bold formatting."""
@@ -1426,9 +1483,7 @@ class ComposeWidget(QWidget):
         self.to_edit.setText(prefill.get('to', ''))
         self.cc_edit.setText(prefill.get('cc', ''))
         if prefill.get('bcc'):
-            self.bcc_edit.setText(prefill['bcc'])
-            self._bcc_label.show()
-            self.bcc_edit.show()
+            self._show_bcc(prefill['bcc'])
         self.subject_edit.setText(prefill.get('subject', ''))
 
         text = prefill.get('body', '')
@@ -1458,9 +1513,7 @@ class ComposeWidget(QWidget):
         self.to_edit.setText(draft.get('to', ''))
         self.cc_edit.setText(draft.get('cc', ''))
         if draft.get('bcc'):
-            self.bcc_edit.setText(draft['bcc'])
-            self._bcc_label.show()
-            self.bcc_edit.show()
+            self._show_bcc(draft['bcc'])
         self.subject_edit.setText(draft.get('subject', ''))
         body = draft.get('body', '')
         if draft.get('body_type') == 'html':
@@ -1469,6 +1522,24 @@ class ComposeWidget(QWidget):
             body = html_module.escape(body).replace('\n', '<br>')
         self.body_edit.setHtml(body)
         self._add_received_files(draft.get('attachments') or [])
+
+    def _setup_restored(self, message):
+        """Continue writing a message that was not sent after all."""
+        editor = message['editor']
+        self._compose_type = editor['title']
+        self._title_label.setText(self._compose_type)
+        self._draft = message['draft']
+        for i, account in enumerate(self._accounts):
+            if account['id'] == message['account_id']:
+                self.from_combo.setCurrentIndex(i)
+        self.to_edit.setText(', '.join(message['to']))
+        self.cc_edit.setText(', '.join(message['cc']))
+        if message['bcc']:
+            self._show_bcc(', '.join(message['bcc']))
+        self.subject_edit.setText(message['subject'])
+        self.body_edit.setHtml(editor['html'])
+        self._attachments = list(message['attachments'])
+        self._update_attachments_display()
 
     def _setup_reply(self, original_message):
         """Setup for reply."""
@@ -1666,15 +1737,8 @@ class ComposeWidget(QWidget):
 
         self.to_edit.setFocus()
 
-    def _get_html_body(self):
-        """Convert rich text to HTML with proper styling."""
-        if self._use_webengine:
-            html = self.body_edit.toHtmlSync()
-        else:
-            html = self.body_edit.toHtml()
-        if html is None:
-            return None
-
+    def _style_body(self, html: str) -> str:
+        """Prepare the HTML of the editor for other mail programs."""
         # Web-safe sans-serif font stack
         font_stack = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
 
@@ -1762,25 +1826,30 @@ class ComposeWidget(QWidget):
         self._set_sending(True)
 
         subject = self.subject_edit.text().strip()
-        body = self._get_html_body()
-        if body is None:
+        html = self.body_edit.toHtmlSync() if self._use_webengine else self.body_edit.toHtml()
+        if html is None:
             self._set_sending(False)
             QMessageBox.warning(self, "Error", "Could not read the message text. It was not sent, please try again.")
             return
 
-        account_id = self._accounts[from_idx]['id']
-
-        self.sync_manager.send_message(
-            account_id=account_id,
-            to=to_list,
-            subject=subject,
-            body=body,
-            cc=cc_list,
-            bcc=bcc_list,
-            attachments=self._attachments,
-            callback=self._on_sent,
-            draft=self._draft
-        )
+        message = {
+            'account_id': self._accounts[from_idx]['id'],
+            'to': to_list,
+            'subject': subject,
+            'body': self._style_body(html),
+            'cc': cc_list,
+            'bcc': bcc_list,
+            'attachments': self._attachments,
+            'draft': self._draft,
+        }
+        if self._outbox and self._outbox.get_seconds():
+            self._draft_timer.stop()
+            self._sent = self._closing = True
+            self._outbox.add({**message, 'editor': {
+                'html': html, 'title': self._compose_type, 'allow_remote_images': self._allow_remote_images}})
+            self.message_sent.emit()
+            return
+        self.sync_manager.send_message(callback=self._on_sent, **message)
 
     def _check_files(self) -> bool:
         """Check that all files are downloaded, as none must be left out without saying so."""

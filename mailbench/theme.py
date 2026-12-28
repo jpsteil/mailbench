@@ -274,6 +274,7 @@ def stylesheet() -> str:
         #searchBox {{ background: {PANEL}; border: 1px solid {PANEL}; border-radius: 8px; }}
         #searchBox[active="true"] {{ background: {SURFACE}; border-color: {ACCENT}; }}
         TagBox QLineEdit, TagBox QLineEdit:focus {{ background: transparent; border: none; border-radius: 0px; padding: 0px 2px; }}
+        #undoBar {{ background: {SURFACE}; border: 1px solid {ACCENT}; border-radius: 8px; }}
         #tag {{ background: {ACCENT_PALE}; border-radius: 6px; }}
         #tag QLabel {{ color: {ACCENT_TEXT}; }}
         #tag QToolButton {{

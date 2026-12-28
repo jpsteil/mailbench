@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QStatusBar, QMenu, QMenuBar, QMessageBox, QFrame,
     QStyledItemDelegate, QStyle, QAbstractItemView, QSizePolicy,
     QPushButton, QDialog, QFileDialog, QGridLayout, QStackedWidget,
-    QToolButton, QProgressDialog
+    QToolButton, QProgressDialog, QInputDialog
 )
 try:
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -36,6 +36,7 @@ from PySide6.QtGui import (
     QShortcut, QPixmap, QDrag, QDesktopServices
 )
 
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from shiboken6 import isValid
 
 from mailbench.database import Database
@@ -49,8 +50,10 @@ from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.mailto import MailtoListener, needs_confirmation, parse_mailto, request_from_args, send_to_running
 from mailbench.message_search import MessageSearch
 from mailbench.new_mail import NewMailPopups
-from mailbench.opened_files import OpenedFiles
-from mailbench import app_icon, launcher, theme
+from mailbench.opened_files import OpenedFiles, new_path
+from mailbench.outbox import Outbox
+from mailbench.undo import MoveBatch
+from mailbench import app_icon, launcher, printing, spelling, theme
 from mailbench.dialogs.headers_dialog import HeadersDialog
 from mailbench.html_safety import block_remote_images, link_addresses, name_papers, sanitize_html, with_content_policy
 from mailbench.icons import get_icon, set_icon, update_icons
@@ -64,6 +67,7 @@ from mailbench.views.contact_detail import ContactDetailView
 from mailbench.views.notes_view import NotesView
 from mailbench.views.search_box import SearchBox
 from mailbench.views.tasks_view import TasksView
+from mailbench.views.undo_bar import UndoBar
 from mailbench.views.widgets import (
     ImagesBanner, MessageHeader, add_key, create_attachment_card, icon_button, paper_variables, parse_kerio_date,
     update_web_view
@@ -916,6 +920,37 @@ class BlockDropZone(QLabel):
         event.acceptProposedAction()
 
 
+class ComposeWindow(QMainWindow):
+    """Separate window for a message that came back from the outbox while another one is being written."""
+
+    def __init__(self, parent, message: dict):
+        super().__init__(parent)
+        from mailbench.views.compose import ComposeWidget
+
+        self.setWindowTitle(message['subject'] or "(No Subject)")
+        self.resize(800, 600)
+        self._compose_widget = ComposeWidget(
+            self, parent.db, parent.sync_manager, message['account_id'], restored=message, outbox=parent._outbox,
+            font_size=parent.font_size, zoom=parent._preview_zoom,
+            default_attach_dir=parent._get_default_downloads_dir()
+        )
+        self._compose_widget.message_sent.connect(self.close)
+        self._compose_widget.compose_cancelled.connect(self.close)
+        if parent._address_book:
+            self._compose_widget.set_address_book(parent._address_book)
+        self.setCentralWidget(self._compose_widget)
+
+    def closeEvent(self, event):
+        if not self._compose_widget.confirm_discard():
+            event.ignore()
+            return
+        event.accept()
+        windows = self.parent()._message_windows
+        if self in windows:
+            windows.remove(self)
+        self.deleteLater()
+
+
 class MessageWindow(QMainWindow):
     """Separate window for viewing a message."""
 
@@ -926,6 +961,7 @@ class MessageWindow(QMainWindow):
         self._allow_images = allow_images  # Remote ones, which include those in signatures
         self.full_data = full_data or {}
         self.account_id = account_id
+        self._folder_id = parent._current_folder_id  # Where the message is
         self._dark_mode = dark_mode
         self._compose_widget = None
 
@@ -974,6 +1010,10 @@ class MessageWindow(QMainWindow):
         headers_action = QAction("Show Headers", self)
         set_icon(headers_action, "headers")
         headers_action.triggered.connect(self._show_headers)
+        print_action = QAction("Print", self)
+        print_action.setToolTip("Print (Ctrl+P)")
+        set_icon(print_action, "print")
+        print_action.triggered.connect(self._print)
 
         # Use stacked widget to switch between message view and compose
         self._stack = QStackedWidget()
@@ -985,13 +1025,14 @@ class MessageWindow(QMainWindow):
         layout.setContentsMargins(18, 14, 14, 6)
 
         subject = self.msg_data.get('subject', '(No Subject)')
-        self._header = MessageHeader(actions, headers_action)
+        self._header = MessageHeader(actions, print_action, headers_action)
         self._header.set_message(self.msg_data.get('sender_name', ''), self.msg_data.get('sender_email', ''),
                                  subject, self.msg_data.get('date_received', ''))
         self._header.recipients.set_recipients(self.full_data.get('to', ''), self.full_data.get('cc', ''))
+        attachments = self.full_data.get('attachments', [])
         self._header.attachments.set_cards(
-            [self.parent().create_received_attachment_card(att, self.account_id, self)
-             for att in self.full_data.get('attachments', [])])
+            [self.parent().create_received_attachment_card(att, self.account_id, self) for att in attachments],
+            on_save_all=lambda: self.parent().save_all_attachments(attachments, self.account_id, self))
         layout.addWidget(self._header)
 
         self._images_banner = ImagesBanner(self._load_images, self._trust_sender)
@@ -1018,6 +1059,7 @@ class MessageWindow(QMainWindow):
         for key, action in zip(("R", "A", "F", "Delete"), actions):
             action.setToolTip(f"{action.text()} ({key})")
             add_key(self._message_widget, key, action.trigger)
+        add_key(self._message_widget, "Ctrl+P", print_action.trigger)
 
         # Add message widget to stack
         self._stack.addWidget(self._message_widget)
@@ -1073,7 +1115,7 @@ class MessageWindow(QMainWindow):
 
         self._compose_widget = ComposeWidget(
             self, parent.db, parent.sync_manager, self.account_id,
-            reply_to=reply_to, forward=forward, signature=signature,
+            reply_to=reply_to, forward=forward, signature=signature, outbox=parent._outbox,
             font_size=parent.font_size, zoom=parent._preview_zoom,
             default_attach_dir=parent._get_default_downloads_dir()
         )
@@ -1158,6 +1200,10 @@ class MessageWindow(QMainWindow):
         """Show all headers of the message."""
         self.parent().show_headers(self.account_id, self.msg_data.get('item_id'), self.msg_data.get('subject', ''), self)
 
+    def _print(self):
+        """Print the message."""
+        self.parent().print_message(self.msg_data, self.full_data, self._allow_images, self)
+
     def _delete(self):
         """Delete the message."""
         item_id = self.msg_data.get('item_id')
@@ -1165,11 +1211,13 @@ class MessageWindow(QMainWindow):
             return
 
         parent = self.parent()
-        parent.sync_manager.delete_message(
-            self.account_id,
-            item_id,
-            callback=lambda s, e: parent._on_message_deleted(s, e, item_id, -1)
-        )
+        batch = parent.start_move(self.account_id, self._folder_id, 1)
+
+        def on_deleted(success, error):
+            batch.finish_one()
+            parent._on_message_deleted(success, error, item_id, -1)
+
+        parent.sync_manager.delete_message(self.account_id, item_id, callback=on_deleted, on_new_id=batch.add)
         self.close()
 
     def _apply_theme(self):
@@ -1186,6 +1234,11 @@ class MailbenchWindow(QMainWindow):
 
     WIDE_WINDOW = 1600  # From this width, the module icons have their own strip
     ASK_DEFAULT_DAYS = 7  # Before asking again to be the default mail app
+    UNDO_SECONDS = 10  # How long the button to undo a deletion stays. Ctrl+Z works until the next one.
+    HIDDEN_FOLDERS = {  # Non-mail folders and system folders
+        'archive', 'public folders', 'public', 'calendar', 'contacts', 'notes', 'tasks',
+        'suggested contacts', 'infocenter', 'outbox'
+    }
 
     def __init__(self):
         super().__init__()
@@ -1205,6 +1258,7 @@ class MailbenchWindow(QMainWindow):
             self.db.remove_stored_bodies()
         except Exception as e:  # Tried again at the next start
             log.warning("Stored email texts not removed: %s", e)
+        spelling.apply(self.db)  # Before the first browser view
         self._opened_files = OpenedFiles()
         self.kerio_pool = KerioConnectionPool()
         self.sync_manager = SyncManager(self.kerio_pool, self.db, self)
@@ -1240,6 +1294,8 @@ class MailbenchWindow(QMainWindow):
         self._message_windows: list[MessageWindow] = []
         self._showing_drafts = False
         self._sync_failed = False  # The status bar says so
+        self._last_move: Optional[tuple] = None  # (account_id, folder_id, item IDs) to undo it
+        self._finishing = False  # Sending the last messages before closing
 
         self._theme_setting = self.db.get_setting("theme", "System")
         self._dark_mode = self._detect_dark_mode()
@@ -1255,6 +1311,9 @@ class MailbenchWindow(QMainWindow):
         self._create_actions()
         self._create_main_layout()
         self._create_statusbar()
+        self._undo_bar = UndoBar(self)
+        self._outbox = Outbox(self, self.sync_manager, self.db.get_setting, UndoBar(self, level=1),
+                              self._reopen_message, self._statusbar.showMessage)
 
         # Keyboard shortcuts
         self._create_shortcuts()
@@ -1345,6 +1404,7 @@ class MailbenchWindow(QMainWindow):
         for widget in (self._message_list, self._preview_widget):
             for key, handler in (("R", self._reply), ("A", self._reply_all), ("F", self._forward)):
                 self._mail_shortcuts.append(add_key(widget, key, handler))
+            self._mail_shortcuts.append(add_key(widget, "Ctrl+Z", self._undo_move))
 
         # Escape to clear the search
         escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -1376,6 +1436,23 @@ class MailbenchWindow(QMainWindow):
         refresh_action.setShortcut("F5")
         refresh_action.triggered.connect(self._check_mail)
         file_menu.addAction(refresh_action)
+
+        file_menu.addSeparator()
+
+        new_folder_action = QAction("New &Folder...", self)
+        new_folder_action.triggered.connect(lambda: self._new_folder(self._current_account_id))
+        file_menu.addAction(new_folder_action)
+
+        file_menu.addSeparator()
+
+        print_action = QAction("&Print...", self)
+        print_action.setShortcut("Ctrl+P")
+        print_action.triggered.connect(lambda: self._print_current())
+        file_menu.addAction(print_action)
+
+        pdf_action = QAction("Save as PD&F...", self)
+        pdf_action.triggered.connect(lambda: self._print_current(to_pdf=True))
+        file_menu.addAction(pdf_action)
 
         file_menu.addSeparator()
 
@@ -1440,6 +1517,7 @@ class MailbenchWindow(QMainWindow):
         self._forward_action = create("forward", "Forward", "Forward message (F or Ctrl+Shift+F)", self._forward)
         self._delete_action = create("delete", "Delete", "Delete selected messages (Delete)", self._delete_messages)
         self._headers_action = create("headers", "Show Headers", "Show headers", self._show_current_headers)
+        self._print_action = create("print", "Print", "Print (Ctrl+P)", lambda: self._print_current())
 
         # Initially disable message actions (no message selected)
         self._update_message_actions(False)
@@ -1451,6 +1529,7 @@ class MailbenchWindow(QMainWindow):
         self._forward_action.setEnabled(enabled)
         self._delete_action.setEnabled(enabled)
         self._headers_action.setEnabled(enabled)
+        self._print_action.setEnabled(enabled)
 
     def _create_main_layout(self):
         """Create the main layout with module switcher and content area."""
@@ -1619,7 +1698,7 @@ class MailbenchWindow(QMainWindow):
 
         self._preview_header = MessageHeader(
             [self._reply_action, self._reply_all_action, self._forward_action, self._delete_action],
-            self._headers_action)
+            self._print_action, self._headers_action)
         preview_layout.addWidget(self._preview_header)
 
         # Images blocked banner (hidden by default)
@@ -2272,23 +2351,11 @@ class MailbenchWindow(QMainWindow):
                 self._folder_panel.clear_folders(account_id)
 
                 # Sort folders: standard folders first in specific order
-                standard_order = ['inbox', 'sent', 'drafts', 'junk', 'spam', 'trash']
-                # Folders to hide (non-mail folders and system folders)
-                hidden_folders = [
-                    'archive', 'public folders', 'public',
-                    'calendar', 'contacts', 'notes', 'tasks',
-                    'suggested contacts', 'infocenter', 'outbox'
-                ]
+                standard_order = ['inbox', 'sent', 'drafts', 'junk', 'trash']
 
                 def folder_sort_key(f):
-                    name = f['name'].lower()
-                    # Handle "Deleted Items" as Trash
-                    if name == 'deleted items':
-                        name = 'trash'
-                    # Check for standard folders
-                    for i, std in enumerate(standard_order):
-                        if std in name:
-                            return (0, i, f['name'])
+                    if f['folder_type'] in standard_order:
+                        return (0, standard_order.index(f['folder_type']), f['name'])
                     # Other folders come after, sorted alphabetically
                     return (1, 0, f['name'].lower())
 
@@ -2299,7 +2366,7 @@ class MailbenchWindow(QMainWindow):
                     name = folder['name'].lower()
 
                     # Skip hidden folders
-                    if any(h in name for h in hidden_folders):
+                    if name in self.HIDDEN_FOLDERS:
                         continue
 
                     # Skip folders starting with ~ (user root folders)
@@ -2307,13 +2374,13 @@ class MailbenchWindow(QMainWindow):
                         continue
 
                     # Skip duplicate trash folder (Deleted Items = Trash)
-                    if 'deleted items' in name or 'trash' in name:
+                    if folder['folder_type'] == 'trash':
                         if seen_trash:
                             continue
                         seen_trash = True
 
                     # Determine if this is a base folder
-                    is_base = any(std in name for std in standard_order) or 'deleted items' in name
+                    is_base = folder['folder_type'] in standard_order
 
                     self._folder_panel.add_folder(
                         account_id,
@@ -2331,6 +2398,8 @@ class MailbenchWindow(QMainWindow):
                 # Select inbox only on initial connection (no folder selected yet)
                 if not self._current_folder_id:
                     self._select_inbox(account_id)
+                elif self._folder_panel.has_folder(account_id, self._current_folder_id):
+                    self._folder_panel.select_folder(account_id, self._current_folder_id)
             else:
                 self._statusbar.showMessage(f"Failed to load folders: {error}")
 
@@ -2341,7 +2410,7 @@ class MailbenchWindow(QMainWindow):
         # Find inbox folder ID from database
         folders = self.db.get_folders(account_id)
         for folder in folders:
-            if 'inbox' in folder['name'].lower():
+            if folder['folder_type'] == 'inbox':
                 self._folder_panel.select_folder(account_id, folder['folder_id'])
                 self._load_messages(account_id, folder['folder_id'])
                 break
@@ -2774,7 +2843,9 @@ class MailbenchWindow(QMainWindow):
     def _show_attachments(self, attachments: list):
         """Show attachments in preview header with card-style display."""
         self._preview_header.attachments.set_cards(
-            [self.create_received_attachment_card(att, self._current_account_id, self) for att in attachments])
+            [self.create_received_attachment_card(att, self._current_account_id, self) for att in attachments],
+            on_save_all=lambda account_id=self._current_account_id: self.save_all_attachments(
+                attachments, account_id, self))
 
     def create_received_attachment_card(self, attachment: dict, account_id: int, window: QWidget) -> QWidget:
         """Create a card for an attachment of a received email. Its dialogs belong to the given window."""
@@ -2863,6 +2934,119 @@ class MailbenchWindow(QMainWindow):
         if save_path:
             full_url = f"https://{session.config.server}{url}"
             self._save_attachment(full_url, save_path, session)
+
+    def save_all_attachments(self, attachments: list, account_id: int, window: QWidget):
+        """Save the attachments of a received email in a folder. Keeps files that are already there."""
+        folder = QFileDialog.getExistingDirectory(window, "Save All Attachments", self._get_default_downloads_dir())
+        if not folder:
+            return
+        progress = QProgressDialog("Saving attachments...", "Cancel", 0, len(attachments), window)
+        progress.setWindowTitle("Save All Attachments")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(500)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        saved, errors, stopped = [], [], threading.Event()
+
+        def close_progress():
+            if isValid(progress):
+                progress.close()
+                progress.deleteLater()
+
+        def on_cancelled():
+            stopped.set()
+            self._statusbar.showMessage(f"Saved {len(saved)} of {len(attachments)} attachments in {folder}")
+            close_progress()
+
+        def on_file(index, content, error):
+            if stopped.is_set():
+                return
+            name = attachments[index].get('name') or 'attachment'
+            if error is None:
+                try:
+                    path = new_path(folder, name)
+                    with open(path, 'xb') as f:
+                        f.write(content)
+                    saved.append(path)
+                except OSError as e:
+                    error = str(e)
+            if error is not None:
+                errors.append(f"{name}: {error}")
+            if isValid(progress):
+                progress.setValue(index + 1)
+
+        def on_done():
+            if stopped.is_set():
+                return
+            stopped.set()
+            close_progress()
+            self._statusbar.showMessage(f"Saved {len(saved)} attachments in {folder}")
+            if errors:
+                QMessageBox.warning(window if isValid(window) else self, "Save All Attachments",
+                                    "These attachments could not be saved:\n\n" + "\n".join(errors))
+
+        progress.canceled.connect(on_cancelled)
+        self.sync_manager.fetch_attachments(account_id, attachments, on_file, on_done, stopped.is_set)
+
+    # ==================== Printing ====================
+
+    def print_message(self, message: dict, details: dict, allow_images: bool, window: QWidget, to_pdf: bool = False):
+        """Print an email after asking for the printer, or save it as a PDF file."""
+        path = None
+        if to_pdf:
+            path = os.path.join(self._get_default_downloads_dir(), printing.pdf_name(message.get('subject', '')))
+            path, _ = QFileDialog.getSaveFileName(window, "Save as PDF", path, "PDF files (*.pdf)")
+            if not path:
+                return
+            if not path.lower().endswith('.pdf'):
+                path += '.pdf'
+            target = path
+        else:
+            target = QPrinter(QPrinter.PrinterMode.HighResolution)
+            printing.prepare(target)
+            target.setDocName(message.get('subject') or "Email")
+            dialog = QPrintDialog(target, window)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            dialog.deleteLater()
+            if not accepted:
+                return
+
+        def on_done(success):
+            self._statusbar.showMessage((f"Saved: {path}" if to_pdf else "Sent to the printer") if success
+                                        else "Not saved" if to_pdf else "Not printed")
+            if not success:
+                QMessageBox.warning(self, "Save as PDF" if to_pdf else "Print",
+                                    f"The file could not be written:\n\n{path}" if to_pdf else
+                                    "The email could not be printed. Check the printer and try again.")
+
+        self._statusbar.showMessage("Saving as PDF..." if to_pdf else "Printing...")
+        printing.PrintJob(self, printing.document(message, details, allow_images), target, on_done)
+
+    def _print_current(self, to_pdf: bool = False):
+        """Print the message in the preview."""
+        if self._current_module != 'mail' or self._preview_stack.currentWidget() is not self._preview_widget:
+            self._statusbar.showMessage("Only received messages can be printed")
+        elif self._is_message_ready():
+            self.print_message(self._messages_by_id.get(self._current_message_id, {}), self._current_message_full_data,
+                               self._remote_images_allowed, self, to_pdf)
+
+    def _print_listed(self, msg: MessageData, to_pdf: bool):
+        """Print a message of the list, which may not be loaded yet."""
+        message, account_id = self._messages_by_id.get(msg.item_id, {}), self._current_account_id
+        allow_images = self.blocklist_manager.is_trusted_sender(msg.sender_email) if msg.sender_email else False
+
+        def on_fetched(success, details, error=None):
+            if success and details:
+                self.print_message(message, details, allow_images, self, to_pdf)
+            else:
+                self._statusbar.showMessage(f"Could not open message: {error or details}")
+
+        details = self._current_message_full_data
+        if msg.item_id == self._current_message_id and details and details.get('item_id') == msg.item_id:
+            allow_images = self._remote_images_allowed
+            on_fetched(True, details)
+        else:
+            self.sync_manager.fetch_message_body(account_id, msg.item_id, callback=on_fetched)
 
     def _get_attachment_warning(self, filename: str) -> tuple[bool, str]:
         """Check if attachment is potentially dangerous and return warning message.
@@ -3085,6 +3269,10 @@ class MailbenchWindow(QMainWindow):
             headers_action = menu.addAction("Show Headers")
             headers_action.triggered.connect(
                 lambda: self.show_headers(self._current_account_id, msg.item_id, msg.subject, self))
+            print_action = menu.addAction("Print...")
+            print_action.triggered.connect(lambda: self._print_listed(msg, to_pdf=False))
+            pdf_action = menu.addAction("Save as PDF...")
+            pdf_action.triggered.connect(lambda: self._print_listed(msg, to_pdf=True))
 
         menu.addSeparator()
 
@@ -3111,16 +3299,100 @@ class MailbenchWindow(QMainWindow):
 
     def _on_folder_context_menu(self, position: QPoint, account_id: int, folder_id: str, folder_name: str):
         """Show context menu for folder."""
-        # Check if this is a trash/deleted folder
-        is_trash = 'trash' in folder_name.lower() or 'deleted' in folder_name.lower()
-
-        if not is_trash:
-            return  # No context menu for non-trash folders (for now)
-
-        menu = QMenu(self)
-        empty_action = menu.addAction("Empty Trash")
-        empty_action.triggered.connect(lambda: self._empty_trash(account_id, folder_id))
+        menu = self._create_folder_menu(account_id, folder_id, folder_name)
         menu.exec_(position)
+        menu.deleteLater()
+
+    def _create_folder_menu(self, account_id: int, folder_id: str, folder_name: str) -> QMenu:
+        """Create the menu of a folder, or of the account without a folder_id."""
+        menu = QMenu(self)
+        menu.addAction("New Folder...").triggered.connect(lambda: self._new_folder(account_id))
+        if folder_id:
+            # The table is empty during a sync
+            kind = (self.db.get_folder_type(account_id, folder_id)
+                    or self.sync_manager.get_folder_type({"name": folder_name}))
+            if kind == "custom":  # The server needs the others
+                menu.addSeparator()
+                menu.addAction("Rename...").triggered.connect(
+                    lambda: self._rename_folder(account_id, folder_id, folder_name))
+                menu.addAction("Delete...").triggered.connect(
+                    lambda: self._delete_folder(account_id, folder_id, folder_name))
+            elif kind == "trash":
+                menu.addSeparator()
+                menu.addAction("Empty Trash").triggered.connect(lambda: self._empty_trash(account_id, folder_id))
+        return menu
+
+    def _ask_folder_name(self, account_id: int, title: str, name: str = "", folder_id: str = "") -> Optional[str]:
+        """Ask for the name of a new or renamed folder, until it can be used. Returns None if cancelled."""
+        while True:
+            name, ok = QInputDialog.getText(self, title, "Name:", text=name)
+            name = name.strip()
+            if not ok or not name:
+                return None
+            taken = {f['name'].lower() for f in self.db.get_folders(account_id) if f['folder_id'] != folder_id}
+            if name.lower() in taken:
+                problem = f"There is already a folder named “{name}”."
+            elif (name.lower() in self.HIDDEN_FOLDERS or name.startswith('~')
+                  or self.sync_manager.get_folder_type({"name": name, "subType": "FSubNone"}) != "custom"):
+                problem = f"“{name}” is used by the mail server. Please choose another name."
+            else:
+                return name
+            QMessageBox.warning(self, title, problem)
+
+    def _on_folder_changed(self, account_id: int, title: str, success: bool, error: str):
+        """Show the folders of the server after a change."""
+        self._load_folders(account_id)
+        if not success:
+            QMessageBox.warning(self, title, f"The server reported an error:\n\n{error}")
+
+    def _new_folder(self, account_id: Optional[int]):
+        """Create a mail folder."""
+        if account_id not in self.connected_accounts:
+            self._statusbar.showMessage("Not connected")
+            return
+        name = self._ask_folder_name(account_id, "New Folder")
+        if not name:
+            return
+        parent_id = next((f['parent_id'] for f in self.db.get_folders(account_id) if f['folder_type'] == 'inbox'), "")
+
+        def on_done(success, error):
+            self._folder_panel.set_folders_expanded(True)
+            self._on_folder_changed(account_id, "New Folder", success, error)
+
+        self.sync_manager.create_item_folder(account_id, name, "FMail", parent_id, on_done)
+
+    def _rename_folder(self, account_id: int, folder_id: str, old_name: str):
+        """Rename a mail folder."""
+        name = self._ask_folder_name(account_id, "Rename Folder", old_name, folder_id)
+        if name and name != old_name:
+            self.sync_manager.rename_item_folder(
+                account_id, folder_id, name,
+                lambda success, error: self._on_folder_changed(account_id, "Rename Folder", success, error))
+
+    def _delete_folder(self, account_id: int, folder_id: str, name: str):
+        """Delete a mail folder, after moving its messages to the trash."""
+        trash = next((f for f in self.db.get_folders(account_id) if f['folder_type'] == 'trash'), None)
+        if not trash:
+            self._statusbar.showMessage("The folders haven't loaded yet, try again in a moment")
+            return
+        button = QMessageBox.StandardButton
+        if QMessageBox.question(
+                self, "Delete Folder", f"Delete the folder “{name}”?\n\nIts messages move to {trash['name']}.",
+                button.Yes | button.No, button.No) != button.Yes:
+            return
+
+        def on_done(success, error):
+            if success:
+                self._statusbar.showMessage(f"Deleted the folder {name}")
+                if self._last_move and self._last_move[1] == folder_id:
+                    self._last_move = None  # Nowhere to go back to
+                    self._undo_bar.hide()
+                if (self._current_account_id, self._current_folder_id) == (account_id, folder_id):
+                    self._current_folder_id = None  # Opens the inbox
+            self._on_folder_changed(account_id, "Delete Folder", success, error)
+
+        self._statusbar.showMessage(f"Deleting the folder {name}...")
+        self.sync_manager.delete_mail_folder(account_id, folder_id, trash['folder_id'], on_done)
 
     def _empty_trash(self, account_id: int, folder_id: str):
         """Empty the trash folder - permanently delete all messages."""
@@ -3219,13 +3491,69 @@ class MailbenchWindow(QMainWindow):
         if not self._current_account_id:
             return
 
-        for index in self._message_list.selectedIndexes():
-            msg: MessageData = index.data(Qt.ItemDataRole.DisplayRole)
-            if msg:
-                self.sync_manager.move_message(
-                    self._current_account_id, msg.item_id, folder_id,
-                    callback=lambda s, e, iid=msg.item_id: self._on_message_moved(s, e, iid)
-                )
+        messages = [index.data(Qt.ItemDataRole.DisplayRole) for index in self._message_list.selectedIndexes()]
+        self._move_messages([msg.item_id for msg in messages if msg], folder_id)
+
+    def _move_messages(self, item_ids: list, folder_id: str):
+        """Move messages of the open folder to another one."""
+        batch = self.start_move(self._current_account_id, self._current_folder_id, len(item_ids), folder_id)
+
+        def on_moved(success, error, item_id):
+            self._on_message_moved(success, error, item_id)
+            batch.finish_one()
+
+        for item_id in item_ids:
+            self.sync_manager.move_message(
+                self._current_account_id, item_id, folder_id,
+                callback=lambda s, e, iid=item_id: on_moved(s, e, iid), on_new_id=batch.add
+            )
+
+    def start_move(self, account_id: int, source_id: str, count: int, target_id: str = "") -> MoveBatch:
+        """Prepare to undo moving messages out of a folder. Without a target, they are deleted."""
+        folders = {f['folder_id']: f for f in self.db.get_folders(account_id)}
+        target = "" if folders.get(target_id, {}).get('folder_type') == 'trash' else target_id
+
+        def on_done(new_ids):
+            if not new_ids or not source_id or folders.get(source_id, {}).get('folder_type') == 'trash' and not target:
+                return
+            self._last_move = (account_id, source_id, new_ids)
+            text = "Message" if len(new_ids) == 1 else f"{len(new_ids)} messages"
+            name = folders.get(target, {}).get('name')
+            text += f" moved to {name}" if name else " moved" if target else " deleted"
+            self._undo_bar.offer(text, self._undo_move, self.UNDO_SECONDS)
+
+        return MoveBatch(count, on_done)
+
+    def _undo_move(self):
+        """Move the messages back that were deleted or moved last."""
+        if not self._last_move:
+            self._statusbar.showMessage("Nothing to undo")
+            return
+        account_id, folder_id, item_ids = self._last_move
+        self._last_move = None
+        self._undo_bar.hide()
+        errors = []
+
+        def on_done(new_ids):
+            count = len(item_ids) - len(errors)
+            self._statusbar.showMessage(f"Moved back {count} message{'' if count == 1 else 's'}"
+                                        + (f". Failed: {errors[0]}" if errors else ""))
+            if (self._current_account_id, self._current_folder_id) == (account_id, folder_id):
+                if new_ids and not self._compose_widget:
+                    self._waiting_message_id = new_ids[0]
+                self._full_check_mail()  # They can be old
+            self._update_unread_badge()
+
+        batch = MoveBatch(len(item_ids), on_done)
+
+        def on_moved(success, error):
+            if not success:
+                errors.append(error)
+            batch.finish_one()
+
+        self._statusbar.showMessage("Moving back...")
+        for item_id in item_ids:
+            self.sync_manager.move_message(account_id, item_id, folder_id, callback=on_moved, on_new_id=batch.add)
 
     def _on_message_moved(self, success: bool, error: str, item_id: str):
         """Handle message moved."""
@@ -3245,15 +3573,11 @@ class MailbenchWindow(QMainWindow):
         count = len(item_ids)
         self._statusbar.showMessage(f"Moving {count} message{'s' if count > 1 else ''}...")
 
-        for item_id in item_ids:
-            self.sync_manager.move_message(
-                account_id, item_id, folder_id,
-                callback=lambda s, e, iid=item_id: self._on_message_moved(s, e, iid)
-            )
+        self._move_messages(item_ids, folder_id)
 
     # ==================== Compose (Inline) ====================
 
-    def _show_compose(self, reply_to=None, forward=None, initial_to=None, draft=None, prefill=None):
+    def _show_compose(self, reply_to=None, forward=None, initial_to=None, draft=None, prefill=None, restored=None):
         """Show the compose widget inline, replacing the preview pane."""
         from mailbench.views.compose import ComposeWidget
 
@@ -3274,6 +3598,7 @@ class MailbenchWindow(QMainWindow):
         self._compose_widget = ComposeWidget(
             self, self.db, self.sync_manager, account_id,
             reply_to=reply_to, forward=forward, draft=draft, signature=signature, prefill=prefill,
+            outbox=self._outbox, restored=restored,
             font_size=self.font_size, zoom=self._preview_zoom,
             default_attach_dir=self._get_default_downloads_dir()
         )
@@ -3293,7 +3618,22 @@ class MailbenchWindow(QMainWindow):
         self._preview_stack.setCurrentWidget(self._compose_widget)
 
         # Focus the appropriate field after widget is shown
-        QTimer.singleShot(0, self._compose_widget.focus_first_empty if prefill else self._compose_widget.focus_to_field)
+        QTimer.singleShot(0, self._compose_widget.focus_first_empty if prefill or restored
+                          else self._compose_widget.focus_to_field)
+
+    def _reopen_message(self, message: dict, error: Optional[str]):
+        """Continue writing a message that was not sent, because of the user or an error."""
+        if self._compose_widget:
+            window = ComposeWindow(self, message)
+            self._message_windows.append(window)
+            window.show()
+        else:
+            if self._current_module != 'mail':
+                self._module_switcher.set_module('mail')
+                self._on_module_selected('mail')
+            self._show_compose(restored=message)
+        if error is not None:
+            QMessageBox.warning(self, "Error", f"Failed to send: {error}")
 
     def listen_for_mailto(self):
         """Open the mailto links and files that come while Mailbench is running."""
@@ -3551,12 +3891,19 @@ class MailbenchWindow(QMainWindow):
                 self._show_message_count()
                 self._message_list.setFocus()
 
+        batch = self.start_move(self._current_account_id, self._current_folder_id, len(messages_to_delete))
+
+        def on_answer(success, error, item_id):
+            on_deleted(success, error, item_id)
+            batch.finish_one()
+
         # Start deletions
         for item_id in messages_to_delete:
             self.sync_manager.delete_message(
                 self._current_account_id,
                 item_id,
-                callback=lambda s, e, iid=item_id: on_deleted(s, e, iid)
+                callback=lambda s, e, iid=item_id: on_answer(s, e, iid),
+                on_new_id=batch.add
             )
 
     def _on_message_deleted(self, success: bool, error: str, item_id: str, select_row: int = -1):
@@ -4205,15 +4552,31 @@ class MailbenchWindow(QMainWindow):
         """Ask before losing unsent messages in any window. Returns True if closing is fine."""
         widgets = [self._compose_widget] + [win._compose_widget for win in self._message_windows if win.isVisible()]
         widgets = [widget for widget in widgets if widget]
-        if all(widget.confirm_discard() for widget in widgets):
+        if all(widget.confirm_discard() for widget in widgets) and self._finish_sending():
             return True
         for widget in widgets:
             widget.keep_open()
         return False
 
+    def _finish_sending(self) -> bool:
+        """Send what is in the outbox before closing. Returns False if it should stay open."""
+        if not self._outbox.is_busy:
+            return True
+        self._statusbar.showMessage("Sending your message before closing...")
+        self._finishing = True
+        try:
+            result = self._outbox.finish()
+        finally:
+            self._finishing = False
+        if result is None:
+            button = QMessageBox.StandardButton
+            return QMessageBox.question(self, "Close", "A message is still being sent. Close anyway?",
+                                        button.Yes | button.No, button.No) == button.Yes
+        return result
+
     def closeEvent(self, event):
         """Handle window close."""
-        if not self._confirm_close():
+        if self._finishing or not self._confirm_close():
             event.ignore()
             return
 

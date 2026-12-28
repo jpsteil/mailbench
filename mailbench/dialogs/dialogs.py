@@ -5,11 +5,13 @@ import sys
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QListWidget, QGroupBox, QCheckBox, QSpinBox, QFileDialog,
-    QMessageBox, QDialogButtonBox, QComboBox
+    QMessageBox, QDialogButtonBox, QComboBox, QInputDialog
 )
 from PySide6.QtCore import Qt
 
+from mailbench import spelling
 from mailbench.kerio_client import KerioConfig, KerioSession
+from mailbench.outbox import DEFAULT_SECONDS
 from mailbench.theme import DARK_THEMES
 from mailbench.version import __version__
 
@@ -392,6 +394,17 @@ class SettingsDialog(QDialog):
         self.autosave_check = QCheckBox("Save automatically while writing")
         self.autosave_check.setChecked(self.db.get_setting("autosave_drafts", "1") == "1")
         add_row("Drafts", self.autosave_check)
+        self.spelling_check = QCheckBox("Underline mistakes")
+        self.spelling_check.setChecked(self.db.get_setting("spell_check", "1") == "1")
+        self._own_words = None  # Only set if the user changed them
+        add_row("Spelling", self.spelling_check, add_button("My Words...", self._edit_words))
+        self.undo_send_combo = QComboBox()
+        for text, value in (("Off", "0"), ("5 seconds", "5"), ("10 seconds", "10"), ("20 seconds", "20"),
+                            ("30 seconds", "30")):
+            self.undo_send_combo.addItem(text, value)
+        self.undo_send_combo.setCurrentIndex(max(0, self.undo_send_combo.findData(
+            self.db.get_setting("undo_send_seconds", str(DEFAULT_SECONDS)))))
+        add_row("Time to undo sending", self.undo_send_combo)
 
         add_section("Files")
         self.save_dir_edit = QLineEdit(self.db.get_setting("default_save_directory", "")
@@ -419,6 +432,14 @@ class SettingsDialog(QDialog):
         btn_box.accepted.connect(self._save)
         btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
+
+    def _edit_words(self):
+        """Let the user change the words they added to the dictionary."""
+        words = spelling.get_words(self.db) if self._own_words is None else self._own_words
+        text, ok = QInputDialog.getMultiLineText(
+            self, "My Words", "Words that are spelled correctly, one on each line:", "\n".join(words))
+        if ok:
+            self._own_words = text.split()
 
     def _test_popup(self):
         """Show a popup, to check that the desktop allows them."""
@@ -457,6 +478,12 @@ class SettingsDialog(QDialog):
         self.db.set_setting("default_save_directory", save_dir)
         self.db.set_setting("autosave_drafts", "1" if self.autosave_check.isChecked() else "0")
         self.db.set_setting("popups", self.popups_combo.currentData())
+        self.db.set_setting("undo_send_seconds", self.undo_send_combo.currentData())
+        self.db.set_setting("spell_check", "1" if self.spelling_check.isChecked() else "0")
+        if self._own_words is None:
+            spelling.apply(self.db)
+        else:
+            spelling.set_words(self.db, self._own_words)
 
         self.accept()
 

@@ -16,6 +16,7 @@ from unittest import mock
 _tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows can't delete files in use
 os.environ["XDG_CONFIG_HOME"] = _tmp.name
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["QTWEBENGINE_DICTIONARIES_PATH"] = os.path.join(_tmp.name, "dictionaries")
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 
 from PySide6.QtCore import QEvent, Qt
@@ -124,6 +125,7 @@ class WindowTestCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.window = app_module.MailbenchWindow()
         self.window._refresh_timer.stop()
+        self.window.db.set_setting("undo_send_seconds", "0")
         self.window.db.save_account("Me", "me@x.com", "server", "me", "")
         self.window._current_account_id = self.window.db.get_accounts()[0]["id"]
         self.window._current_folder_id = "f"
@@ -201,7 +203,7 @@ class ComposeTests(WindowTestCase):
         widget.body_edit._run_js('document.execCommand("selectAll")')
         widget._toggle_bold()
         spin(0.2)
-        self.assertRegex(widget._get_html_body(), r"<b>abc</b>|font-weight: bold")
+        self.assertRegex(widget._style_body(widget.body_edit.toHtmlSync()), r"<b>abc</b>|font-weight: bold")
 
     def test_reply_all_recipients(self):
         widget = self.compose(reply_to=self.reply("x", reply_all=True))

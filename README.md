@@ -10,14 +10,17 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Drafts** - Saved to the server while writing; double-click one in Drafts to continue
 - **Desktop popups** - For new mail in the inbox or all folders (off until turned on in Settings)
 - **WebEngine-based editor** - Rich HTML compose with inline image support
-- **Attachments** - View, download, and attach files
+- **Spell check** - Underlines misspelled words while writing (US English), all on your own computer
+- **Attachments** - View, download, and attach files, or save all of them at once
+- **Printing** - Print emails or save them as PDF files
+- **Undo** - Take back deleted and moved messages, and sending for a few seconds
 - **Address book integration** - Autocomplete from Kerio contacts and cached addresses
 - **Calendar** - Month, week, day and agenda views with repeating events and guests
 - **Tasks** - Due dates, priorities, progress and reminders
 - **Notes** - Colored notes with search
 - **Local caching** - SQLite database for offline message access
 - **Search** - Combine sender, recipient, subject, date and other filters as tags, and save them as favorites
-- **Drag and drop** - Move messages between folders
+- **Folders** - Create, rename and delete mail folders, and drag messages between them
 - **Block sender/domain** - Drag messages to block folders
 - **Message flagging** - Flag important messages
 - **Keyboard shortcuts** - Efficient navigation and actions
@@ -88,6 +91,9 @@ If something goes wrong, **Help > Show Log File** has the details. It never cont
 | Ctrl+0 | Reset zoom |
 | Ctrl+Enter | Send message (in compose) |
 | Delete | Delete message |
+| Ctrl+Z | Undo deleting or moving messages |
+| Ctrl+P | Print message |
+| Ctrl+Shift+B | Add BCC (in compose) |
 | Escape | Clear search / Discard compose |
 
 ## License
