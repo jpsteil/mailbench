@@ -4,7 +4,7 @@ import threading
 import urllib.request
 import json
 
-__version__ = "0.6.13"
+__version__ = "0.6.14"
 
 
 def get_installed_version():
