@@ -56,6 +56,18 @@ def main():
             from mailbench.launcher import make_default
             sys.exit(0 if make_default() else 1)
 
+        elif arg == "--mcp":
+            try:
+                from mailbench.mcp_server import main as run_server
+            except ImportError as e:
+                if (e.name or "").split(".")[0] not in ("mcp", "pydantic"):
+                    raise
+                # Not to the output, which belongs to the program that started it
+                print("This needs Python 3.11 and the MCP library: pipx inject mailbench \"mcp>=2.4,<3\"",
+                      file=sys.stderr)
+                sys.exit(1)
+            run_server()
+
         elif arg in ("--help", "-h"):
             print("Mailbench - Python Email Client for Kerio Connect")
             print()
@@ -65,6 +77,7 @@ def main():
             print("  --install-launcher   Create a desktop launcher for this OS")
             print("  --remove-launcher    Remove the desktop launcher")
             print("  --set-default        Make Mailbench the default mail app (Linux)")
+            print("  --mcp                Let an AI assistant read your email (started by the assistant)")
             print("  --help, -h           Show this help message")
             print()
             print("Run without arguments to start the application.")

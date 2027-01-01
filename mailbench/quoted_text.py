@@ -163,13 +163,13 @@ def text_to_html(text: str, subject: str = "") -> str:
     def escape(part):
         return html.escape(part, quote=False).replace("\n", "<br>")
 
-    start = _find_text_quote(text.splitlines(keepends=True))
+    start = find_text_quote(text.splitlines(keepends=True))
     if start is None or re.match(r"\s*(fwd?|wg|tr)\s*:", subject, re.IGNORECASE):
         return escape(text)
     return escape(text[:start]) + _OPEN + escape(text[start:]) + _CLOSE
 
 
-def _find_text_quote(lines: list[str]) -> Optional[int]:
+def find_text_quote(lines: list[str]) -> Optional[int]:
     """Get the position where the quoted messages at the end of a text start."""
     first = next((i for i, line in enumerate(lines) if _ORIGINAL_MESSAGE.match(line)), None)
     if first is None:

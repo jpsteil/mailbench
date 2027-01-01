@@ -24,6 +24,7 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Block sender/domain** - Drag messages to block folders
 - **Message flagging** - Flag important messages
 - **Keyboard shortcuts** - Efficient navigation and actions
+- **AI summaries** - Let Claude or another assistant read and summarize your email, without being able to change it
 - **Zoom support** - Ctrl+scroll or shortcuts to adjust preview size
 
 ## Security Features
@@ -72,6 +73,21 @@ To email files, right-click them and choose:
 - **macOS** - *Quick Actions > Email with Mailbench*, after **Settings > App launcher > Install**
 
 Or run `mailbench report.pdf photo.jpg`.
+
+### Summaries by an AI assistant
+
+Mailbench has an MCP server, which lets an assistant like Claude find and read emails: "Summarize my unread emails", or "What came in last week about the move?" It uses the accounts set up in Mailbench. It can't send, delete, move or mark anything, and emails stay unread.
+
+**The emails it reads are sent to the company behind the assistant.** Check that this is allowed before using it for company email. Anyone can send you an email with instructions for an assistant in it, so be careful with assistants that can also do things for you without asking.
+
+It needs Python 3.11 or newer. Add the library, then connect Claude Code:
+
+```bash
+pipx inject mailbench "mcp>=2.4,<3"
+claude mcp add --scope user mailbench -- mailbench --mcp
+```
+
+For other programs, the command is `mailbench` with the argument `--mcp`.
 
 The status bar displays a permanent zoom indicator showing the current preview zoom level.
 

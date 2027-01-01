@@ -36,7 +36,7 @@ jobs:
             libxtst6 libxcb-cursor0 fonts-dejavu-core
 
       - name: Install Mailbench
-        run: pip install .
+        run: pip install ".[mcp]"
 
       - name: Run the tests
         run: python -m unittest
@@ -61,7 +61,7 @@ jobs:
         run: tzutil /s "Central Standard Time"
 
       - name: Install Mailbench
-        run: pip install .
+        run: pip install ".[mcp]"
 
       - name: Run the tests
         run: python -m unittest
