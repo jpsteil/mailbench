@@ -50,7 +50,7 @@ class DraftTests(WindowTestCase):
         self.session.download_attachment = lambda url, name: b"file"
         self.window.kerio_pool._sessions[self.account_id] = self.session
 
-    def call(self, method, params=None):
+    def call(self, method, params=None, timeout=30):
         if method == "Mails.create":
             time.sleep(self.delay)
             if self.error:

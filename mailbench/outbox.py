@@ -13,7 +13,8 @@ class Outbox(QObject):
 
     A message is a dict with the arguments of SyncManager.send_message(), and "editor" with what the
     editor needs to continue writing it. reopen(message, error) shows it again when it is taken back,
-    or with the error when it could not be sent.
+    or with the error when it could not be sent. message["editor"]["maybe_sent"] tells if it may have
+    been sent anyway.
     """
 
     def __init__(self, parent: QObject, sync_manager, get_setting: Callable, bar, reopen: Callable, on_status: Callable):
@@ -73,7 +74,8 @@ class Outbox(QObject):
                 self._on_status("Message sent")
             else:
                 self._failed = True
-                self._on_status("Message not sent")
+                self._on_status("Message not sent" if success is False else "The message may have been sent")
+                message["editor"]["maybe_sent"] = success is None
                 self._reopen(message, error)
 
         self._sync_manager.send_message(

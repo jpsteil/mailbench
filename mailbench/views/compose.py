@@ -738,6 +738,16 @@ class AddressBox(TagBox):
         return super().eventFilter(watched, event)
 
 
+def show_send_error(parent, error: str, maybe_sent: bool):
+    """Tell that a message was not sent, or that it is not known."""
+    if maybe_sent:
+        QMessageBox.warning(parent, "Not Sure If Sent",
+                            "The mail server didn't confirm that your message was sent. It may have been.\n\n"
+                            f"Look in the Sent folder before sending it again.\n\n{error}")
+    else:
+        QMessageBox.warning(parent, "Error", f"Failed to send: {error}")
+
+
 class ComposeWidget(QWidget):
     """Inline compose email widget that replaces the preview pane."""
 
@@ -767,6 +777,7 @@ class ComposeWidget(QWidget):
         self._default_attach_dir = default_attach_dir or ""
 
         self._sending = False
+        self._maybe_sent = False  # The server didn't answer, so sending again needs a question
         self._sent = False
         self._closing = False  # Sent, or the user agreed to discard
 
@@ -779,6 +790,7 @@ class ComposeWidget(QWidget):
         self._allow_remote_images = not quoted or quoted.get('allow_remote_images', False)
         if restored:
             self._allow_remote_images = restored['editor']['allow_remote_images']
+            self._maybe_sent = restored['editor'].get('maybe_sent', False)
 
         self._create_ui()
         self._setup_shortcuts()
@@ -1822,6 +1834,15 @@ class ComposeWidget(QWidget):
         if not self._check_files():
             return
 
+        if self._maybe_sent:
+            button = QMessageBox.StandardButton
+            if QMessageBox.question(
+                self, "Send Again", "This message may have been sent already. Look in the Sent folder first.\n\n"
+                "Send it again?", button.Yes | button.No, button.No
+            ) != button.Yes:
+                return
+            self._maybe_sent = False
+
         # Set before reading the body, as that keeps processing clicks while waiting
         self._set_sending(True)
 
@@ -1976,7 +1997,8 @@ class ComposeWidget(QWidget):
             self._sent = self._closing = True
             self.message_sent.emit()
         else:
-            QMessageBox.warning(self, "Error", f"Failed to send: {message}")
+            self._maybe_sent = success is None
+            show_send_error(self, message, self._maybe_sent)
 
     def _get_current_state(self):
         """Get current state of all fields except the body, for change detection."""

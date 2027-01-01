@@ -232,6 +232,22 @@ class ComposeTests(WindowTestCase):
             widget._send()
             self.assertEqual(len(sent), 2)
 
+    def test_asks_before_sending_twice(self):
+        widget = self.compose(reply_to=self.reply("x"))
+        sent = []
+        with mock.patch.object(self.window.sync_manager, "send_message", lambda **kw: sent.append(kw)), \
+                warnings() as shown:
+            widget._send()
+            sent[0]["callback"](None, "Read timed out")
+            self.assertIn("It may have been", shown[0])
+            with answers(NO) as asked:
+                widget._send()
+            self.assertEqual((len(asked), len(sent)), (1, 1))
+            self.assertTrue(widget._send_btn.isEnabled())
+            with answers(YES):
+                widget._send()
+            self.assertEqual(len(sent), 2)
+
     def test_draft_survives_new_message_and_close(self):
         self.window._show_compose()
         draft = self.window._compose_widget

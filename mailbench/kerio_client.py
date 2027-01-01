@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote, unquote, urljoin
 import re
 import requests
+from urllib3.exceptions import NewConnectionError
 
 from mailbench.addresses import format_address, is_valid_address, parse_email_address
 from mailbench.calendar_data import format_datetime
@@ -129,16 +130,16 @@ class KerioSession:
             self._request_id += 1
             return self._request_id
 
-    def call(self, method: str, params: Optional[Dict] = None) -> Dict:
+    def call(self, method: str, params: Optional[Dict] = None, timeout: float = 30) -> Dict:
         """Make a JSON-RPC call. Logs in again if the session expired."""
         token = self.token
         try:
-            return self._post(method, params, token)
+            return self._post(method, params, token, timeout)
         except KerioError as e:
             # The server refuses such calls before doing anything, so they can be repeated
             if e.code != KerioError.SESSION_EXPIRED or not token or self.closed or not self._renew(token):
                 raise
-        return self._post(method, params, self.token)
+        return self._post(method, params, self.token, timeout)
 
     def _renew(self, old_token: str) -> bool:
         """Log in again, unless another thread just did. Returns False if the session wasn't the problem."""
@@ -196,7 +197,7 @@ class KerioSession:
         if not isinstance(result, dict) or "error" not in result:  # An expired session has both
             response.raise_for_status()
         if result is None:
-            raise KerioError("The server's answer could not be read")
+            raise UnreadableAnswerError("The server's answer could not be read")
         if "error" in result:
             error = result["error"]
             raise KerioError(clean_error_message(error.get("message", "Unknown error")), error.get("code", -1))
@@ -421,8 +422,28 @@ class KerioError(Exception):
         super().__init__(f"Kerio Error {code}: {message}")
 
 
+class UnreadableAnswerError(KerioError):
+    """The server answered, but not in a way that tells what it did."""
+
+
 class MessageError(Exception):
     """A message that could not be sent or saved."""
+
+
+def may_have_arrived(error: Exception) -> bool:
+    """Check if the server may have done what it was asked, although the call failed."""
+    if isinstance(error, UnreadableAnswerError):
+        return True
+    if isinstance(error, requests.exceptions.HTTPError):  # From 500, it can be a proxy that gave up waiting
+        return error.response is None or error.response.status_code >= 500
+    if isinstance(error, (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError,
+                          requests.exceptions.ProxyError)):
+        return False
+    if isinstance(error, requests.exceptions.ConnectionError):
+        # Without a connection, nothing was sent. Otherwise it broke at some point.
+        reason = getattr(error.args[0], "reason", None) if error.args else None
+        return not isinstance(reason, NewConnectionError)
+    return isinstance(error, requests.exceptions.RequestException)
 
 
 class KerioConnectionPool:
@@ -1050,10 +1071,23 @@ class SyncManager:
         if new_id and on_new_id:
             self._ui_callback(on_new_id, new_id)
 
+    def _find_trash(self, session, account_id: int) -> str:
+        """Get the ID of the trash folder. Raises an exception if there is none."""
+        for folder in self.db.get_folders(account_id):
+            if folder.get("folder_type") == "trash":
+                return folder["folder_id"]
+        # The table is empty during a sync, so ask the server
+        for folder in session.call("Folders.get").get("list") or []:
+            if (folder.get("type") not in ("FContact", "FCalendar", "FTask", "FNote") and folder.get("id")
+                    and self.get_folder_type(folder) == "trash"):
+                return folder["id"]
+        raise MessageError("There is no folder for deleted messages on the server, so nothing was deleted")
+
     def delete_message(self, account_id: int, item_id: str, hard_delete: bool = False,
                        callback: Optional[Callable] = None, on_new_id: Optional[Callable] = None):
         """Delete a message. If hard_delete=True, permanently delete; otherwise move to trash.
 
+        Without a trash folder it fails, as nothing may be deleted permanently without asking.
         If it was moved, on_new_id gets its new ID before the callback runs.
         """
         def do_delete():
@@ -1065,21 +1099,9 @@ class SyncManager:
 
                 if hard_delete:
                     # Permanently delete
-                    session.call("Mails.remove", {"ids": [item_id]})
+                    self._check_errors(session.call("Mails.remove", {"ids": [item_id]}) or {})
                 else:
-                    # Move to trash - find trash folder first
-                    folders = self.db.get_folders(account_id)
-                    trash_folder = None
-                    for f in folders:
-                        if f.get("folder_type") == "trash":
-                            trash_folder = f
-                            break
-
-                    if trash_folder:
-                        self._move_mail(session, item_id, trash_folder["folder_id"], on_new_id)
-                    else:
-                        # No trash folder found, just remove
-                        session.call("Mails.remove", {"ids": [item_id]})
+                    self._move_mail(session, item_id, self._find_trash(session, account_id), on_new_id)
 
                 # Remove from cache
                 cached = self.db.get_message_by_item_id(item_id)
@@ -1154,12 +1176,17 @@ class SyncManager:
 
         self.executor.submit(do_empty)
 
+    SEND_TIMEOUT = 120  # Giving up early leaves it unclear whether a message was sent
+
     def send_message(self, account_id: int, to: List[str], subject: str, body: str,
                      cc: List[str] = None, bcc: List[str] = None,
                      attachments: List[dict] = None,
                      original_id: str = None, is_reply: bool = False, is_forward: bool = False,
                      callback: Optional[Callable] = None, draft=None):
         """Send a new email with optional attachments. Removes its Draft once it is sent.
+
+        Calls callback(success, error). success is None if the message may have been sent, as the
+        connection broke before the server answered. It must not be sent again without asking.
 
         Security: This function intentionally does NOT request read receipts
         (Disposition-Notification-To header) to protect recipient privacy.
@@ -1173,7 +1200,14 @@ class SyncManager:
 
                 mail = self._build_mail(session, to, cc, bcc, subject, body, attachments)
                 mail["send"] = True  # Actually send the email, not just save as draft
-                self._create_mail(session, mail)
+                try:
+                    self._create_mail(session, mail, self.SEND_TIMEOUT)
+                except Exception as e:
+                    if not may_have_arrived(e):
+                        raise
+                    log.warning("No answer after sending: %s", e)
+                    self._ui_callback(callback, None, str(e))
+                    return
                 if draft:
                     draft.finish()
 
@@ -1239,9 +1273,9 @@ class SyncManager:
                 mail[key] = value
         return mail
 
-    def _create_mail(self, session: KerioSession, mail: dict) -> Optional[str]:
+    def _create_mail(self, session: KerioSession, mail: dict, timeout: float = 30) -> Optional[str]:
         """Send or save a message. Returns its ID if the server tells, or raises an exception."""
-        result = session.call("Mails.create", {"mails": [mail]})
+        result = session.call("Mails.create", {"mails": [mail]}, timeout=timeout) or {}
         errors = result.get("errors", [])
         if errors:
             raise MessageError("; ".join(clean_error_message(e.get("message", str(e))) for e in errors))

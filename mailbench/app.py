@@ -3635,7 +3635,8 @@ class MailbenchWindow(QMainWindow):
                 self._on_module_selected('mail')
             self._show_compose(restored=message)
         if error is not None:
-            QMessageBox.warning(self, "Error", f"Failed to send: {error}")
+            from mailbench.views.compose import show_send_error
+            show_send_error(self, error, message['editor'].get('maybe_sent', False))
 
     def listen_for_mailto(self):
         """Open the mailto links and files that come while Mailbench is running."""
@@ -3895,9 +3896,21 @@ class MailbenchWindow(QMainWindow):
 
         batch = self.start_move(self._current_account_id, self._current_folder_id, len(messages_to_delete))
 
+        answers, errors = [], []
+
         def on_answer(success, error, item_id):
             on_deleted(success, error, item_id)
             batch.finish_one()
+            answers.append(item_id)
+            if not success:
+                errors.append(error)
+            if errors and len(answers) == len(messages_to_delete):
+                if len(answers) == 1:
+                    self._statusbar.showMessage(f"Delete failed: {errors[0]}")
+                else:
+                    self._statusbar.showMessage(f"{len(errors)} of {len(answers)} messages not deleted")
+                    QMessageBox.warning(self, "Delete Messages", f"{len(errors)} of {len(answers)} messages could "
+                                        f"not be deleted:\n\n" + "\n".join(dict.fromkeys(errors)))
 
         # Start deletions
         for item_id in messages_to_delete:

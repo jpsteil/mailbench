@@ -41,7 +41,7 @@ class FakeServer:
     def sent(self, method):
         return [params for name, params in self.calls if name == method]
 
-    def call(self, method, params=None):
+    def call(self, method, params=None, timeout=30):
         self.calls.append((method, copy.deepcopy(params)))
         if method == "Folders.get":
             return {"list": copy.deepcopy(self.folders)}
@@ -153,6 +153,54 @@ class UndoTests(ServerTestCase):
         wait(lambda: "Move failed" in self.window._statusbar.currentMessage())
         self.assertFalse(self.bar().isVisible())
         self.assertIsNone(self.window._last_move)
+
+
+class DeleteTests(ServerTestCase):
+    def delete(self, *ids):
+        self.select(*ids)
+        warnings = []
+        with answers(YES), mock.patch.object(QMessageBox, "warning", lambda *args: warnings.append(args[2])):
+            self.window._delete_messages()
+            wait(lambda: self.window._statusbar.currentMessage().endswith("not deleted") or warnings
+                 or "Delete failed" in self.window._statusbar.currentMessage()
+                 or not set(ids) & set(self.shown()))
+            spin(0.1)
+        return warnings
+
+    def test_trash_is_found_during_a_sync(self):
+        self.window.db.clear_folders(self.account_id)
+        self.delete("B")
+        self.assertEqual(self.server.mails["B'"], "del")
+        self.assertEqual(self.server.sent("Mails.remove"), [])
+
+    def test_nothing_is_lost_without_a_trash_folder(self):
+        self.server.folders = [f for f in self.server.folders if f["id"] != "del"]
+        self.window.db.clear_folders(self.account_id)
+        self.delete("B")
+        self.assertIn("nothing was deleted", self.window._statusbar.currentMessage())
+        self.assertEqual(self.shown(), ["A", "B", "C"])
+        self.assertEqual(self.server.mails["B"], "in")
+        self.assertEqual(self.server.sent("Mails.remove"), [])
+
+    def test_refused_permanent_delete_is_reported(self):
+        results = []
+        with mock.patch.object(self.server, "call", return_value={"errors": [{"message": "Access denied"}]}):
+            self.window.sync_manager.delete_message(self.account_id, "A", hard_delete=True,
+                                                    callback=lambda *args: results.append(args))
+            wait(lambda: results)
+        self.assertEqual(results, [(False, "Kerio Error -1: Access denied")])
+
+    def test_failures_of_several_are_reported(self):
+        del self.server.mails["B"]  # Removed by another program
+        warning, = self.delete("A", "B", "C")
+        self.assertEqual(warning, "1 of 3 messages could not be deleted:\n\nKerio Error -1: Not found")
+        self.assertEqual(self.shown(), ["B"])
+        self.assertTrue(self.window._undo_bar.isVisible())  # For the others
+
+    def test_failure_of_one_is_reported(self):
+        del self.server.mails["B"]
+        self.assertEqual(self.delete("B"), [])
+        self.assertEqual(self.window._statusbar.currentMessage(), "Delete failed: Kerio Error -1: Not found")
 
 
 class FolderTests(ServerTestCase):
@@ -311,6 +359,32 @@ class OutboxTests(ServerTestCase):
         with answers(CANCEL) as asked:
             window.close()
         self.assertEqual((len(asked), window.isVisible()), (1, True))
+
+    def test_message_that_may_have_been_sent(self):
+        self.write("One")._send()
+        self.window._outbox.send_held()
+        warnings = []
+        with mock.patch.object(QMessageBox, "warning", lambda *args: warnings.append(args[2])):
+            self.answers[0](None, "Read timed out")
+        self.assertIn("It may have been", warnings[0])
+        widget = self.window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        with answers(NO) as asked:
+            widget._send()
+        self.assertIn("may have been sent already", asked[0])
+        self.assertFalse(self.window._outbox.is_busy)
+        with answers(YES):
+            widget._send()
+        self.window._outbox.send_held()
+        self.assertEqual(len(self.sent), 2)
+        with mock.patch.object(QMessageBox, "warning"):
+            self.answers[1](False, "Quota reached")  # Certain this time
+        widget = self.window._compose_widget
+        wait(lambda: widget.body_edit._ready)
+        with answers(NO) as asked:
+            widget._send()
+        self.assertEqual(asked, [])
+        self.assertTrue(self.window._outbox.is_busy)
 
     def test_closing_sends_first(self):
         self.write()._send()

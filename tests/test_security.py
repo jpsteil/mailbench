@@ -14,7 +14,9 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from mailbench import app as app_module
 from mailbench.html_safety import clean_for_quote, link_addresses, name_papers, sanitize_html
-from mailbench.kerio_client import KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager, image_name
+from mailbench.kerio_client import (
+    KerioConfig, KerioConnectionPool, KerioError, KerioSession, SyncManager, image_name, may_have_arrived
+)
 from tests.test_review_fixes import WindowTestCase, destroy, qapp, spin, tearDownModule, wait  # noqa: F401
 
 IMAGE = "https://mail.x/webmail/api/download/attachment/x.com/me/1/logo?version=2&sid=SECRET"
@@ -146,6 +148,42 @@ class SentMailTests(unittest.TestCase):
         manager.executor.shutdown()
         mails = [params["mails"][0] for method, params in server.calls if method == "Mails.create"]
         return results[0], mails[0] if mails else None, server
+
+    def test_unclear_if_sent(self):
+        draft = mock.Mock()
+
+        def send(error):
+            session = FakeServer().session()
+            session.token = "t"
+            session.session.post = mock.Mock(side_effect=error) if isinstance(error, Exception) else \
+                mock.Mock(return_value=error)
+            pool = KerioConnectionPool()
+            pool._sessions[1] = session
+            manager = SyncManager(pool, mock.Mock())
+            results = []
+            manager.send_message(1, ["a@y.com"], "s", "x", callback=lambda *args: results.append(args), draft=draft)
+            manager.executor.shutdown()
+            self.assertEqual(session.session.post.call_count, 1)  # Never repeated by itself
+            return results[0][0]
+
+        def answer(status, content=b"<html>"):
+            response = requests.Response()
+            response.status_code, response._content = status, content
+            return response
+
+        errors = requests.exceptions
+        for error in (errors.ReadTimeout("slow"), errors.ConnectionError("Connection aborted"),
+                      answer(504), answer(200)):
+            self.assertIsNone(send(error), error)
+        for error in (errors.ConnectTimeout("slow"), errors.SSLError("bad"), answer(403),
+                      answer(200, b'{"error": {"message": "Quota reached", "code": 1}}')):
+            self.assertIs(send(error), False, error)
+        draft.finish.assert_not_called()
+
+    def test_offline_is_certain(self):
+        with self.assertRaises(requests.exceptions.ConnectionError) as caught:
+            requests.post("http://127.0.0.1:1/", timeout=5)  # Nothing listens there
+        self.assertFalse(may_have_arrived(caught.exception))
 
     def test_images_are_included_without_the_session_id(self):
         escaped = IMAGE.replace("&", "&amp;")
