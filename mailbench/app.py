@@ -46,6 +46,7 @@ from mailbench.calendar_manager import CalendarManager
 from mailbench.contacts_manager import ContactsManager
 from mailbench.folder_items import NoteManager, TaskManager
 from mailbench.addresses import format_address
+from mailbench.assistant_access import AssistantAccess
 from mailbench.log import get_log_path, set_up as set_up_log
 from mailbench.mailto import MailtoListener, needs_confirmation, parse_mailto, request_from_args, send_to_running
 from mailbench.message_search import MessageSearch
@@ -1265,6 +1266,7 @@ class MailbenchWindow(QMainWindow):
         self.blocklist_manager = BlocklistManager(self.db, self.sync_manager)
         self.contacts_manager = ContactsManager(self.db, self.sync_manager)
         self.calendar_manager = CalendarManager(self.db, self.sync_manager)
+        self.assistant_access = AssistantAccess(self.db)
         self._junk_folder_id: Optional[str] = None
         self._popups = NewMailPopups(
             self, self.sync_manager, self.db.get_setting,
@@ -4581,6 +4583,7 @@ class MailbenchWindow(QMainWindow):
             return
 
         self._mailto_listener.stop()
+        self.assistant_access.stop()
 
         # Save blocklist data to server before closing
         self.blocklist_manager.save_all()
@@ -4636,6 +4639,7 @@ def main():
     window.show()
     threading.Thread(target=launcher.update_icon, daemon=True).start()
     window.listen_for_mailto()
+    window.assistant_access.apply_setting()
     window.offer_default = True
     if request:
         window.open_request(**request)

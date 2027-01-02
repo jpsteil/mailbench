@@ -3,13 +3,13 @@
 import os
 import sys
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QListWidget, QGroupBox, QCheckBox, QSpinBox, QFileDialog,
     QMessageBox, QDialogButtonBox, QComboBox, QInputDialog
 )
 from PySide6.QtCore import Qt
 
-from mailbench import spelling
+from mailbench import assistant_access, spelling
 from mailbench.kerio_client import KerioConfig, KerioSession
 from mailbench.outbox import DEFAULT_SECONDS
 from mailbench.theme import DARK_THEMES
@@ -411,6 +411,22 @@ class SettingsDialog(QDialog):
                                        or self._get_default_downloads_dir())
         add_row("Downloads folder", self.save_dir_edit, add_button("Browse...", self._browse_save_dir), stretch=True)
 
+        add_section("AI assistants")
+        self.assistant_check = QCheckBox("While Mailbench is open")
+        self.assistant_check.setChecked(self.app.assistant_access.is_on)
+        copy_button = add_button("Copy Setup Command", self._copy_assistant_command)
+        copy_button.setEnabled(self.assistant_check.isChecked())
+        self.assistant_check.toggled.connect(copy_button.setEnabled)
+        add_row("Let them read my email", self.assistant_check)
+        add_row("Connect Claude Code", copy_button)
+        note = QLabel("They can also save drafts, but not send or delete.\n"
+                      "What they read goes to the company behind them.")
+        if not assistant_access.is_available():
+            self.assistant_check.setEnabled(False)
+            copy_button.setEnabled(False)
+            note.setText("This needs Python 3.11 or newer.")
+        form.addWidget(note, form.rowCount(), 1)
+
         add_section("Desktop")
         add_row("App launcher", add_button("Install", self._install_launcher),
                 add_button("Remove", self._remove_launcher))
@@ -440,6 +456,17 @@ class SettingsDialog(QDialog):
             self, "My Words", "Words that are spelled correctly, one on each line:", "\n".join(words))
         if ok:
             self._own_words = text.split()
+
+    def _copy_assistant_command(self):
+        """Copy the command that connects Claude Code."""
+        try:
+            QApplication.clipboard().setText(self.app.assistant_access.setup_command())
+        except OSError as e:
+            QMessageBox.warning(self, "AI Assistants", f"The key for assistants can't be saved: {e}")
+            return
+        QMessageBox.information(
+            self, "AI Assistants", "The command is copied. Save the settings, then run it once in a terminal to connect "
+            "Claude Code.\n\nIt has a private key for your email in it, so don't share it.")
 
     def _test_popup(self):
         """Show a popup, to check that the desktop allows them."""
@@ -484,6 +511,11 @@ class SettingsDialog(QDialog):
             spelling.apply(self.db)
         else:
             spelling.set_words(self.db, self._own_words)
+
+        self.db.set_setting(assistant_access.SETTING, "1" if self.assistant_check.isChecked() else "0")
+        problem = self.app.assistant_access.apply_setting()
+        if problem:
+            QMessageBox.warning(self, "AI Assistants", problem)
 
         self.accept()
 

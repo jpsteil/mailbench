@@ -18,13 +18,12 @@ A desktop email client for Kerio Connect mail servers, built with Python and Qt.
 - **Calendar** - Month, week, day and agenda views with repeating events and guests
 - **Tasks** - Due dates, priorities, progress and reminders
 - **Notes** - Colored notes with search
-- **Local caching** - SQLite database for offline message access
 - **Search** - Combine sender, recipient, subject, date and other filters as tags, and save them as favorites
 - **Folders** - Create, rename and delete mail folders, and drag messages between them
 - **Block sender/domain** - Drag messages to block folders
 - **Message flagging** - Flag important messages
 - **Keyboard shortcuts** - Efficient navigation and actions
-- **AI summaries** - Let Claude or another assistant read and summarize your email, without being able to change it
+- **AI summaries** - Let Claude or another assistant search and summarize your email and draft replies, without being able to send or change anything
 - **Zoom support** - Ctrl+scroll or shortcuts to adjust preview size
 
 ## Security Features
@@ -76,18 +75,27 @@ Or run `mailbench report.pdf photo.jpg`.
 
 ### Summaries by an AI assistant
 
-Mailbench has an MCP server, which lets an assistant like Claude find and read emails: "Summarize my unread emails", or "What came in last week about the move?" It uses the accounts set up in Mailbench. It can't send, delete, move or mark anything, and emails stay unread.
+Mailbench has an MCP server, which lets an assistant like Claude work with your email while Mailbench is open: "Summarize my unread emails", "What did we agree with Ann about the move?", or "Draft a reply to Bob". It uses the accounts set up in Mailbench, and can:
+
+- find emails by date, people, folder, or any words in them, including sent ones
+- read emails, whole conversations, and attachments (PDF, Word, Excel, PowerPoint, text and pictures)
+- save a reply in your Drafts folder, for you to check and send
+
+It can't send, delete, move or mark anything, and emails stay unread.
+
+For searching, it keeps a copy of your emails in `mail.db`, next to Mailbench's own database (`~/.local/share/mailbench` on Linux). Large mailboxes take a few requests until all of it is there. The file isn't encrypted, so use it on a computer with an encrypted disk. You can delete it at any time, and it's made again when needed.
 
 **The emails it reads are sent to the company behind the assistant.** Check that this is allowed before using it for company email. Anyone can send you an email with instructions for an assistant in it, so be careful with assistants that can also do things for you without asking.
 
-It needs Python 3.11 or newer. Add the library, then connect Claude Code:
+It's off until you turn it on, and needs Python 3.11 or newer:
 
-```bash
-pipx inject mailbench "mcp>=2.4,<3"
-claude mcp add --scope user mailbench -- mailbench --mcp
-```
+1. In **File > Settings > AI assistants**, turn on the access.
+2. Click **Copy Setup Command**, and save the settings.
+3. Run the command once in a terminal, to connect Claude Code. Then start a new session there.
 
-For other programs, the command is `mailbench` with the argument `--mcp`.
+The server is part of the app. When Mailbench is closed, assistants can't read anything. If you open it after starting a Claude Code session, reconnect with `/mcp` or start a new session.
+
+Other programs can connect to `http://127.0.0.1:47612/mcp` with the header from that command. It has a private key in it, and only programs on this computer that know it can connect.
 
 The status bar displays a permanent zoom indicator showing the current preview zoom level.
 

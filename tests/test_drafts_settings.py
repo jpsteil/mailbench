@@ -230,6 +230,26 @@ class SettingsTests(WindowTestCase):
         self.assertEqual((again.popups_combo.currentData(), again.autosave_check.isChecked(),
                           again.save_dir_edit.text()), ("all", False, folder))
 
+    def test_access_for_assistants(self):
+        access = self.window.assistant_access
+        self.assertFalse(access.is_on)
+        applied = []
+        with mock.patch.object(access, "apply_setting", lambda: applied.append(access.is_on) or ""), \
+                mock.patch("mailbench.assistant_access.is_available", return_value=True), \
+                mock.patch.object(QMessageBox, "information"):
+            for on in (True, False):
+                dialog = SettingsDialog(self.window, self.window.db, self.window)
+                self.addCleanup(dialog.deleteLater)
+                self.assertEqual(dialog.assistant_check.isChecked(), not on)
+                button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Copy Setup Command")
+                dialog.assistant_check.setChecked(on)
+                self.assertEqual(button.isEnabled(), on)
+                button.click()
+                dialog.save_dir_edit.setText("/")
+                dialog._save()
+        self.assertEqual(applied, [True, False])
+        self.assertIn(access.get_key(), QApplication.clipboard().text())
+
     def test_menus_are_readable_on_windows(self):
         """Windows gives menus its own text color, so they must not depend on it."""
         window = self.window

@@ -1,23 +1,36 @@
-"""Reading emails for an AI assistant: finding them, and getting their text. Nothing here can change a mailbox."""
+"""Emails for an AI assistant: finding them, getting their text, and saving replies as drafts.
 
+Nothing here can send, delete or change an email.
+"""
+
+import html
+import json
+import logging
 import re
 import threading
 import time
 from datetime import datetime, timedelta
-from html.parser import HTMLParser
 from typing import Optional
 
-from mailbench.addresses import format_address
-from mailbench.calendar_data import parse_datetime
-from mailbench.kerio_client import KerioConfig, KerioError, KerioSession, SyncManager
-from mailbench.quoted_text import find_text_quote, fold_quotes
+import requests
+
+from mailbench.addresses import format_address, is_valid_address
+from mailbench.attachment_text import AttachmentError, read_attachment
+from mailbench.kerio_client import (KerioConfig, KerioError, KerioSession, MessageError, SyncManager,
+                                    embedded_image_pattern)
+from mailbench.mail_store import MailStore, list_files, mail_body, search_query
+from mailbench.mail_text import body_to_text, message_body
+
+log = logging.getLogger(__name__)
 
 # Searched only if asked for
-SPECIAL_FOLDERS = ("sent", "drafts", "trash", "junk", "outbox", "quarantine")
+SPECIAL_FOLDERS = ("drafts", "trash", "junk", "outbox", "quarantine")
 MAX_RESULTS = 200
 MAX_READ = 20
-MAX_SCANNED = 20_000  # Per folder
+MAX_CONVERSATION = 40
 MAX_TEXT = 60_000  # Of all emails that are read at once
+SYNC_SECONDS = 40  # A large mailbox is copied in several steps, as assistants don't wait for long
+_FRESH_SECONDS = 15
 _RETRY_LOGIN_SECONDS = 300
 
 
@@ -25,92 +38,27 @@ class ReadError(Exception):
     """Something that the assistant can be told."""
 
 
-class ReadOnlySession(KerioSession):
-    """A session that refuses everything that could change the mailbox, whatever it is asked to do."""
+class GuardedSession(KerioSession):
+    """A session that can only read, and save drafts. It refuses everything else, whatever it is asked to do."""
 
     ALLOWED = frozenset(("Session.login", "Session.logout", "Session.whoAmI", "Folders.get", "Mails.get",
                          "Mails.getById"))
 
+    stopped = False
+
     def _post(self, method, params, token, timeout=30):
-        if method not in self.ALLOWED:
-            raise PermissionError(f"{method} is not allowed, as this connection can only read")
+        if self.stopped and method != "Session.logout":
+            raise requests.exceptions.ConnectionError("Mailbench is closing")
+        if method == "Mails.create":
+            if not params["mails"] or not all(mail.get("send") is False and mail.get("folderId")
+                                              for mail in params["mails"]):
+                raise PermissionError("This connection can't send emails")
+        elif method not in self.ALLOWED:
+            raise PermissionError(f"{method} is not allowed, as this connection can only read and save drafts")
         return super()._post(method, params, token, timeout)
 
     def upload_attachment(self, *args, **kwargs):
-        raise PermissionError("This connection can only read")
-
-
-class _TextExtractor(HTMLParser):
-    """Gets the text of an email that a person would see."""
-
-    _BLOCKS = {"p", "div", "br", "tr", "li", "table", "ul", "ol", "blockquote", "hr", "pre",
-               "h1", "h2", "h3", "h4", "h5", "h6"}
-    _SKIPPED = {"head", "style", "script", "title"}
-    _VOID = {"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-    _HIDDEN = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d]*[1-9])", re.IGNORECASE)
-
-    def __init__(self, keep_hidden: bool):
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.has_quote = False
-        self._keep_hidden = keep_hidden
-        self._skipping = ""  # The tag whose end is awaited
-        self._depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        if self._skipping:
-            self._depth += tag == self._skipping
-            return
-        values = {name: value or "" for name, value in attrs}
-        is_quote = tag == "details" and values.get("class") == "mailbench-quote"
-        is_hidden = not self._keep_hidden and ("hidden" in values or self._HIDDEN.search(values.get("style", "")))
-        if tag not in self._VOID and (is_quote or is_hidden or tag in self._SKIPPED):
-            self.has_quote |= is_quote
-            self._skipping, self._depth = tag, 1
-            return
-        if tag in self._BLOCKS:
-            self.parts.append("\n")
-        elif tag in ("td", "th"):
-            self.parts.append(" ")
-        if tag == "li":
-            self.parts.append("- ")
-
-    def handle_endtag(self, tag):
-        if self._skipping:
-            self._depth -= tag == self._skipping
-            if not self._depth:
-                self._skipping = ""
-        elif tag in self._BLOCKS:
-            self.parts.append("\n")
-
-    def handle_data(self, data):
-        if not self._skipping:
-            self.parts.append(re.sub(r"\s+", " ", data))
-
-
-def _tidy(text: str) -> str:
-    # Invisible characters fill up the previews of newsletters
-    text = re.sub(r"[\u00ad\u034f\u061c\u200b-\u200f\u2060-\u2064\ufeff\U000e0000-\U000e007f]", "", text)
-    text = re.sub(r"[^\S\n]+", " ", text)
-    return re.sub(r"\n{3,}", "\n\n", re.sub(r" ?\n ?", "\n", text)).strip()
-
-
-def body_to_text(body: str, is_html: bool, subject: str = "", with_quotes: bool = False) -> tuple[str, bool]:
-    """Get the readable text of an email. Returns (text, whether earlier messages below it were left out)."""
-    if not is_html:
-        start = None
-        if not with_quotes and not re.match(r"\s*(fwd?|wg|tr)\s*:", subject, re.IGNORECASE):
-            start = find_text_quote(body.splitlines(keepends=True))
-        return _tidy(body if start is None else body[:start]), start is not None
-    source = body if with_quotes else fold_quotes(body, subject)
-    for keep_hidden in (False, True):  # Rather show too much than nothing
-        extractor = _TextExtractor(keep_hidden)
-        extractor.feed(source)
-        extractor.close()
-        text = _tidy("".join(extractor.parts))
-        if text:
-            break
-    return text, extractor.has_quote
+        raise PermissionError("This connection can't upload files")
 
 
 def parse_time(text: str, is_end: bool = False) -> datetime:
@@ -126,29 +74,39 @@ def parse_time(text: str, is_end: bool = False) -> datetime:
     return value
 
 
-def _local_time(text: str) -> Optional[datetime]:
-    try:
-        return parse_datetime(text)[0]
-    except ValueError:
-        return None
+def _format_time(timestamp: Optional[float]) -> str:
+    return f"{datetime.fromtimestamp(timestamp):%Y-%m-%dT%H:%M}" if timestamp is not None else ""
 
 
 class MailReader:
-    """Finds and reads the emails of the accounts that are set up in Mailbench."""
+    """Finds and reads the emails of the accounts that are set up in Mailbench, in a local copy of them.
 
-    def __init__(self, db, create_session=ReadOnlySession):
+    The copy is brought up to date before each answer. If the server can't be reached, it's used as it is.
+    """
+
+    def __init__(self, db, store: MailStore, create_session=GuardedSession):
         self.db = db
+        self.store = store
         self._create_session = create_session
-        self._helper = SyncManager(None, db)  # For reading the answers of the server
+        self._helper = SyncManager(None, db)  # For the data of the server
         self._sessions: dict = {}  # account ID -> (login data, session)
         self._failed: dict = {}  # account ID -> (login data, time, error)
+        self._synced: dict = {}  # account -> (time, notes)
         self._lock = threading.RLock()
+        self._stopped = False
+
+    def stop(self):
+        """Give up what another thread is just doing, so that it can be closed soon."""
+        self._stopped = True
+        for _, session in list(self._sessions.values()):
+            session.stopped = True
 
     def close(self):
         with self._lock:
             for _, session in self._sessions.values():
                 session.logout(3)
             self._sessions.clear()
+            self.store.close()
         self._helper.executor.shutdown(wait=False)
 
     def _accounts(self, name: Optional[str] = None) -> list[dict]:
@@ -165,6 +123,8 @@ class MailReader:
         return accounts
 
     def _session(self, account_id: int):
+        if self._stopped:
+            raise ReadError("Mailbench is closing")
         account = self.db.get_account(account_id)
         if not account:
             raise ReadError("This account no longer exists")
@@ -194,172 +154,298 @@ class MailReader:
         return session
 
     def _folders(self, session) -> list[dict]:
-        """Get the mail folders, with their kind."""
+        """Get the mail folders, with their kind.
+
+        The mailbox itself is in the list too, but can't be opened. Administrators also get the archive of the server,
+        which can have everyone's emails, so that is left out.
+        """
         return [{"id": f["id"], "name": f.get("name", ""), "kind": self._helper.get_folder_type(f),
                  "unread": f.get("messageUnread"), "total": f.get("messageCount")}
                 for f in session.call("Folders.get").get("list") or []
-                if f.get("id") and f.get("type") not in ("FContact", "FCalendar", "FTask", "FNote")]
+                if f.get("id") and f.get("type", "FMail") == "FMail" and f.get("placeType") != "FPlaceArchive"]
+
+    @staticmethod
+    def _key(account: dict) -> str:
+        """Identify the mailbox, as the numbers of accounts can be used again."""
+        return f"{account['email'].lower()}|{account['server'].lower()}"
+
+    def _sync(self, accounts: list[dict]) -> list[str]:
+        """Bring the local copy up to date. Returns what the assistant should know about it."""
+        self.store.keep_accounts([self._key(account) for account in self.db.get_accounts()])
+        notes = []
+        deadline = time.monotonic() + SYNC_SECONDS
+        for account in accounts:
+            key = self._key(account)
+            last, note = self._synced.get(key, (None, ""))
+            if last is None or time.monotonic() - last > _FRESH_SECONDS:
+                try:
+                    session = self._session(account["id"])
+                    missing = self.store.sync(session, key, self._folders(session), deadline)
+                    note = (f"{account['email']}: {missing} older emails are not in the local copy yet, so they are "
+                            "missing here. It continues with each call.") if missing else ""
+                    last = None if missing else time.monotonic()
+                except requests.exceptions.RequestException as e:
+                    copied = self.store.last_sync(key)
+                    if copied is None:
+                        raise
+                    note = (f"{account['email']}: the mail server could not be reached ({type(e).__name__}). "
+                            f"This is from the local copy of {_format_time(copied)}.")
+                    last = time.monotonic()  # Don't wait for it every time
+                self._synced[key] = last, note
+            if note:
+                notes.append(note)
+        return notes
+
+    @staticmethod
+    def _answer(notes: list[str], **content) -> dict:
+        result = {"now": f"{datetime.now():%A %Y-%m-%dT%H:%M}", **content}
+        if notes:
+            result["incomplete"] = " ".join(notes)
+        return result
 
     def list_mailboxes(self) -> dict:
         """Get the accounts and their folders."""
         with self._lock:
-            result = []
+            result, notes = [], []
             for account in self._accounts():
                 entry = {"account": account["email"]}
                 try:
+                    notes += self._sync([account])
                     entry["folders"] = [
                         {key: folder[key] for key in ("name", "kind", "unread", "total") if folder[key] is not None}
-                        for folder in self._folders(self._session(account["id"]))]
+                        for folder in self.store.folders(self._key(account))]
                 except ReadError as e:  # The others may work
                     entry["error"] = str(e)
                 result.append(entry)
-            return {"now": f"{datetime.now():%A %Y-%m-%dT%H:%M}", "accounts": result}
+            return self._answer(notes, accounts=result)
 
     def find(self, start: Optional[str] = None, end: Optional[str] = None, unread_only: bool = False,
-             flagged_only: bool = False, sender: Optional[str] = None, subject: Optional[str] = None,
-             folder: Optional[str] = None, account: Optional[str] = None, limit: int = 100, offset: int = 0) -> dict:
+             flagged_only: bool = False, sender: Optional[str] = None, recipient: Optional[str] = None,
+             subject: Optional[str] = None, text: Optional[str] = None, folder: Optional[str] = None,
+             account: Optional[str] = None, limit: int = 100, offset: int = 0) -> dict:
         """Find emails, newest first."""
         first = parse_time(start) if start else None
         last = parse_time(end, is_end=True) if end else None
         if first and last and first >= last:
             raise ReadError("The start must be before the end")
+        if text and not search_query(text):
+            raise ReadError("The text to search for must have letters or digits")
         limit, offset = max(1, min(limit, MAX_RESULTS)), max(0, offset)
         wanted = (folder or "").strip().lower()
-        sender, subject = (sender or "").strip().lower(), (subject or "").strip().lower()
-
-        def matches(mail, received):
-            return ((not first or received and received >= first) and (not last or received and received < last)
-                    and not (unread_only and mail["is_read"]) and not (flagged_only and not mail["is_flagged"])
-                    and sender in f"{mail['sender_name']} <{mail['sender_email']}>".lower()
-                    and subject in mail["subject"].lower())
-
-        found, searched, incomplete, more = [], [], [], False
         with self._lock:
-            for entry in self._accounts(account):
-                session = self._session(entry["id"])
-                for place in self._folders(session):
-                    if wanted not in (place["name"].lower(), place["kind"]) if wanted \
-                            else place["kind"] in SPECIAL_FOLDERS:
-                        continue
-                    searched.append(place["name"] if len(self._accounts()) == 1
-                                    else f"{entry['email']}: {place['name']}")
-                    if unread_only and place["unread"] == 0:
-                        continue
-                    mails, has_more, is_cut = self._scan(session, place, first, matches, offset + limit)
-                    found += [(received, entry, place, mail) for received, mail in mails]
-                    more |= has_more
-                    if is_cut:
-                        incomplete.append(place["name"])
-        if wanted and not searched:
-            raise ReadError(f"There is no folder {folder!r}. Use list_mailboxes to see them.")
-        found.sort(key=lambda item: item[0] or datetime.min, reverse=True)
-        page = found[offset:offset + limit]
-        more |= len(found) > offset + limit
-        result = {"now": f"{datetime.now():%A %Y-%m-%dT%H:%M}", "searched_folders": searched,
-                  "emails": [self._describe(*item) for item in page]}
-        if more:
+            accounts = {self._key(a): a for a in self._accounts(account)}
+            notes = self._sync(list(accounts.values()))
+            places = {(key, place["folder_id"]): place for key in accounts for place in self.store.folders(key)
+                      if (wanted in (place["name"].lower(), place["kind"]) if wanted
+                          else place["kind"] not in SPECIAL_FOLDERS)}
+            if wanted and not places:
+                raise ReadError(f"There is no folder {folder!r}. Use list_mailboxes to see them.")
+            found, total = self.store.find(
+                list(places), first and first.timestamp(), last and last.timestamp(), unread_only, flagged_only,
+                *((value or "").strip() for value in (sender, recipient, subject, text)), limit, offset
+            ) if places else ([], 0)
+        result = self._answer(notes, searched_folders=[
+            place["name"] if len(accounts) == 1 else f"{accounts[key]['email']}: {place['name']}"
+            for (key, _), place in places.items()], total=total, emails=[
+                self._describe(accounts[row["account"]], places[row["account"], row["folder_id"]], row)
+                for row in found])
+        if total > offset + limit:
             result["more"] = f"There are more. Continue with offset={offset + limit}."
-        else:
-            result["total"] = len(found)
-        if incomplete:
-            result["incomplete"] = (f"Only the newest {MAX_SCANNED} emails were searched in: {', '.join(incomplete)}. "
-                                    "Older ones can be missing.")
         return result
-
-    def _scan(self, session, place: dict, first: Optional[datetime], matches, enough: int) -> tuple[list, bool, bool]:
-        """Go through a folder from the newest email. Returns (emails found, whether there are more, whether it gave up).
-
-        The dates are compared here, as not every server version can search by them.
-        """
-        found, seen, unread, position = [], set(), 0, 0
-        size = self._helper.FIRST_PAGE_SIZE
-        while True:
-            page, total = self._helper._query_message_list(session, place["id"], position, size)
-            new = [mail for mail in page if mail["item_id"] not in seen]
-            for mail in new:
-                seen.add(mail["item_id"])
-                unread += not mail["is_read"]
-                received = _local_time(mail["date_received"])
-                if first and received and received < first:
-                    return found, False, False
-                if matches(mail, received):
-                    if len(found) == enough:
-                        return found, True, False
-                    found.append((received, mail))
-            position += len(page)
-            if not new or (position >= total if total else len(page) < size):
-                return found, False, False
-            if len(seen) >= MAX_SCANNED:
-                return found, False, True
-            position = max(0, position - self._helper.PAGE_OVERLAP)
-            size = self._helper.PAGE_SIZE
 
     @staticmethod
-    def _describe(received, account, place, mail) -> dict:
-        result = {
-            "id": f"{account['id']}|{mail['item_id']}",
-            "received": f"{received:%Y-%m-%dT%H:%M}" if received else mail["date_received"],
-            "from": format_address(mail["sender_name"], mail["sender_email"]),
-            "subject": mail["subject"],
-            "folder": place["name"],
-        }
+    def _describe(account: dict, place, row) -> dict:
+        result = {"id": f"{account['id']}|{row['item_id']}", "received": _format_time(row["received"]),
+                  "from": row["sender"], "subject": row["subject"], "folder": place["name"]}
         if place["kind"] in ("sent", "drafts", "outbox"):
-            others = mail["to_count"] - 1
-            result["to"] = (format_address(mail["to_name"], mail["to_email"]) if mail["to_email"] else mail["to_name"]) \
-                + (f" and {others} more" if others > 0 else "")
-        for key, name in (("is_flagged", "flagged"), ("is_answered", "answered"), ("has_attachments", "attachments")):
-            if mail[key]:
+            result["to"] = row["recipients"][:300]
+        for key, name in (("is_flagged", "flagged"), ("is_answered", "answered")):
+            if row[key]:
                 result[name] = True
-        if not mail["is_read"]:
+        if row["files"] != "[]":
+            result["attachments"] = True
+        if not row["is_read"]:
             result["unread"] = True
+        if row["excerpt"]:
+            result["excerpt"] = " ".join(row["excerpt"].split())
         return result
+
+    def _look_up(self, mail_id: str):
+        """Get (account, row in the local copy) for an ID."""
+        account_id, _, item_id = mail_id.partition("|")
+        if not account_id.isdecimal() or not item_id:
+            raise ReadError("Not an ID from find_emails")
+        account = self.db.get_account(int(account_id))
+        if not account:
+            raise ReadError("This account no longer exists")
+        row = self.store.get(self._key(account), item_id)
+        if not row:
+            raise ReadError("It no longer exists, or was moved to another folder")
+        return account, row
 
     def read(self, ids: list[str], include_quotes: bool = False) -> dict:
         """Get the text of some emails. They stay unread."""
         ids = list(dict.fromkeys(ids))
         if not ids or len(ids) > MAX_READ:
             raise ReadError(f"Give 1 to {MAX_READ} IDs at a time")
-        room = MAX_TEXT // len(ids)
+        result = []
         with self._lock:
-            return {"emails": [self._read_one(mail_id, room, include_quotes) for mail_id in ids]}
+            for mail_id in ids:
+                try:
+                    account, row = self._look_up(mail_id)
+                    result.append(self._read_one(account, row, MAX_TEXT // len(ids), include_quotes))
+                except ReadError as e:
+                    result.append({"id": mail_id, "error": str(e)})
+        return {"emails": result}
 
-    def _read_one(self, mail_id: str, room: int, include_quotes: bool) -> dict:
-        account_id, _, item_id = mail_id.partition("|")
-        if not account_id.isdecimal() or not item_id:
-            return {"id": mail_id, "error": "Not an ID from find_emails"}
-        try:
-            session = self._session(int(account_id))
-            found = session.call("Mails.getById", {"ids": [item_id]}).get("result")
-        except (KerioError, ReadError) as e:
-            return {"id": mail_id, "error": getattr(e, "message", str(e))}
-        if not isinstance(found, list) or not found:
-            return {"id": mail_id, "error": "It no longer exists, or was moved to another folder"}
-        mail = found[0]
+    def read_conversation(self, mail_id: str) -> dict:
+        """Get the texts of all emails that belong together, oldest first."""
+        with self._lock:
+            account, row = self._look_up(mail_id)
+            notes = self._sync([account])
+            rows = self.store.conversation(row, account["email"])
+            folders = {place["folder_id"]: place["name"] for place in self.store.folders(row["account"])}
+            shown = rows[-MAX_CONVERSATION:]
+            emails = [{**self._read_one(account, r, MAX_TEXT // len(shown), False),
+                       "folder": folders.get(r["folder_id"], "")} for r in shown]
+        result = self._answer(notes, emails=emails)
+        if len(rows) > len(shown):
+            result["left_out"] = f"The {len(rows) - len(shown)} oldest emails"
+        return result
 
-        def people(key):
-            value = mail.get(key) or []
-            return ", ".join(format_address(p.get("name", ""), p.get("address", "")) if p.get("address")
-                             else p.get("name", "") for p in (value if isinstance(value, list) else [value]))
-
-        parts = {part.get("contentType"): part.get("content") or "" for part in
-                 reversed(mail.get("displayableParts") or [])}  # The first one of each type counts
-        is_html = bool(parts.get("ctTextHtml"))
-        subject = mail.get("subject") or ""
-        text, has_quotes = body_to_text(parts.get("ctTextHtml") or parts.get("ctTextPlain") or "", is_html, subject,
-                                        include_quotes)
-        received = _local_time(mail.get("receiveDate", ""))
-        result = {"id": mail_id, "from": people("from"), "to": people("to"), "subject": subject}
-        if received:
-            result["received"] = f"{received:%Y-%m-%dT%H:%M}"
-        if people("cc"):
-            result["cc"] = people("cc")
-        names = [a.get("name") or "attachment" for a in mail.get("attachments") or []
-                 if not (a.get("contentId") and f"cid:{a['contentId']}" in parts.get("ctTextHtml", ""))]
-        if names:
-            result["attachments"] = names
+    @staticmethod
+    def _read_one(account: dict, row, room: int, include_quotes: bool) -> dict:
+        text, has_quotes = body_to_text(mail_body(row), bool(row["is_html"]), row["subject"], include_quotes)
+        result = {"id": f"{account['id']}|{row['item_id']}", "from": row["sender"], "to": row["recipients"],
+                  "subject": row["subject"], "received": _format_time(row["received"])}
+        if row["cc"]:
+            result["cc"] = row["cc"]
+        if row["files"] != "[]":
+            result["attachments"] = json.loads(row["files"])
         result["text"] = text[:room]
         if len(text) > room:
             result["cut"] = f"{len(text) - room} more characters. Read fewer emails at once to get more."
         if has_quotes:
-            result["earlier_messages"] = "Left out. Use include_quotes to get them."
+            result["earlier_messages"] = "Left out. Use read_conversation, or include_quotes, to get them."
         return result
+
+    def _get_mail(self, account: dict, row) -> tuple[KerioSession, dict]:
+        """Get an email from the server, for what isn't in the local copy."""
+        session = self._session(account["id"])
+        found = session.call("Mails.getById", {"ids": [row["item_id"]]}).get("result")
+        if not found:
+            raise ReadError("It no longer exists, or was moved to another folder")
+        return session, found[0]
+
+    def read_file(self, mail_id: str, name: str, start: int = 0) -> tuple[dict, list[bytes]]:
+        """Get the text of an attachment, or pictures of it as JPEG."""
+        with self._lock:
+            account, row = self._look_up(mail_id)
+            names = json.loads(row["files"])
+            if name not in names:
+                raise ReadError(f"There is no attachment {name!r}. " + (
+                    f"These exist: {', '.join(names)}" if names else "This email has none."))
+            text = self.store.file_text(row["id"], name)
+            if text is None:
+                session, mail = self._get_mail(account, row)
+                file = next((f for f in list_files(mail, message_body(mail.get("displayableParts"))[0])
+                             if f["name"] == name), None)
+                if not file or not file.get("url"):
+                    raise ReadError("The server doesn't have this attachment any more")
+                try:
+                    content = read_attachment(name, session.download_attachment(file["url"], name))
+                except AttachmentError as e:
+                    raise ReadError(str(e)) from e
+                if "pictures" in content:
+                    result = {"name": name}
+                    if content["pages"] > len(content["pictures"]):
+                        result["left_out"] = (f"Only the first {len(content['pictures'])} of {content['pages']} pages "
+                                              "are shown")
+                    return result, content["pictures"]
+                text = content["text"]
+                self.store.save_file_text(row, name, text)
+        start = max(0, start)
+        result = {"name": name, "text": text[start:start + MAX_TEXT] or "(no text)"}
+        if len(text) > start + MAX_TEXT:
+            result["more"] = f"{len(text) - start - MAX_TEXT} more characters. Continue with start={start + MAX_TEXT}."
+        return result, []
+
+    def save_reply(self, mail_id: str, text: str, reply_all: bool = False) -> dict:
+        """Save a reply in the Drafts folder, for the user to check and send.
+
+        It can only go to the people in the email itself, so that no other email can have it sent elsewhere.
+        """
+        if not text.strip():
+            raise ReadError("The reply has no text")
+        with self._lock:
+            account, row = self._look_up(mail_id)
+            session, mail = self._get_mail(account, row)
+            folder = next((f for f in self._folders(session) if f["kind"] == "drafts"), None)
+            if not folder:
+                raise ReadError("There is no Drafts folder")
+            own = account["email"].lower()
+
+            def people(key):
+                value = mail.get(key) or []
+                return [p for p in (value if isinstance(value, list) else [value])
+                        if isinstance(p, dict) and is_valid_address(p.get("address") or "")]
+
+            to = people("replyTo") or people("from")
+            if all(p["address"].lower() == own for p in people("from")):  # Following up on one's own email
+                to = people("to")
+            if not to:
+                raise ReadError("This email has no address to reply to")
+            seen = {own} | {p["address"].lower() for p in to}
+            cc = []
+            for person in people("to") + people("cc") if reply_all else []:
+                if person["address"].lower() not in seen:
+                    seen.add(person["address"].lower())
+                    cc.append(person)
+            to, cc = ([format_address(p.get("name") or "", p["address"]) for p in group] for group in (to, cc))
+            subject = mail.get("subject") or ""
+            if not subject.lower().startswith("re:"):
+                subject = f"Re: {subject}"
+            draft = self._helper._build_mail(session, to, cc, None, subject,
+                                             self._reply_body(session, row, text), None)
+            # As in SyncManager.create_draft()
+            draft.update(send=False, isSeen=True, isMDNSent=True, folderId=folder["id"])
+            try:
+                self._helper._create_mail(session, draft)
+            except MessageError as e:
+                raise ReadError(f"The draft could not be saved: {e}") from e
+            except requests.exceptions.RequestException as e:
+                raise ReadError("The server didn't answer, so the draft may or may not be in the Drafts folder "
+                                f"({type(e).__name__})") from e
+            self._synced.pop(self._key(account), None)
+        result = {"saved_in": folder["name"], "to": ", ".join(to), "subject": subject,
+                  "note": "It was not sent. The user can check, change and send it in Mailbench or webmail."}
+        if cc:
+            result["cc"] = ", ".join(cc)
+        return result
+
+    @staticmethod
+    def _reply_body(session, row, text: str) -> str:
+        """Build the HTML of a reply like the one of the compose window."""
+        def to_html(value):
+            return html.escape(value).replace("\n", "<br>\n")
+
+        signature = session.get_signature()
+        if signature and "<" not in signature:
+            signature = to_html(signature)
+        # Pictures on the server would have to be uploaded again
+        pattern = embedded_image_pattern(session.config.server)
+        signature = re.sub(r"<img\b[^>]*>", lambda m: "" if pattern.search(m.group()) else m.group(), signature or "",
+                           flags=re.IGNORECASE)
+        original = body_to_text(mail_body(row), bool(row["is_html"]), row["subject"], with_quotes=True)[0]
+        when = f"On {datetime.fromtimestamp(row['received']):%B %d, %Y at %I:%M %p}, " if row["received"] else ""
+        return f"""<html><body>
+<p>{to_html(text.strip())}</p>
+{f'<p><br></p>{signature}' if signature else ''}
+<p style="color: #666;">{when}{html.escape(row['sender'])} wrote:</p>
+<table border="0" cellspacing="0" cellpadding="0">
+<tr>
+<td style="background-color: #ccc; width: 3px;"></td>
+<td style="padding-left: 10px;">{to_html(original)}</td>
+</tr>
+</table>
+</body></html>"""

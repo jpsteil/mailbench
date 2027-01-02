@@ -38,3 +38,8 @@ htmlcov/
 # Distribution
 *.tar.gz
 *.whl
+
+# Made when Mailbench runs from this folder: the key for AI assistants, and the copy of the emails
+assistant.key
+*.db-shm
+*.db-wal
