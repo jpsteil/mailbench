@@ -97,7 +97,7 @@ class FakeSession:
 
 class ReaderTestCase(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows can't delete files in use
         self.addCleanup(folder.cleanup)
         self.db = Database(os.path.join(folder.name, "test.db"))
         self.passwords = {"me@x.com": "pw", "me@y.com": "pw"}
@@ -444,6 +444,22 @@ class DraftTests(ReaderTestCase):
         self.assertEqual(self.session.created, [])
 
 
+def text_pdf(text):
+    """Make a PDF file with a line of text. Qt would need a font for that, and finds none in the tests on Windows."""
+    line = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET"
+    parts = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+             "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+             f"<</Length {len(line)}>>stream\n{line}\nendstream",
+             "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    content, places = "%PDF-1.4\n", []
+    for i, part in enumerate(parts, 1):
+        places.append(len(content))
+        content += f"{i} 0 obj{part}endobj\n"
+    table = "".join(f"{place:010} 00000 n \n" for place in places)
+    return (f"{content}xref\n0 {len(parts) + 1}\n0000000000 65535 f \n{table}trailer<</Size {len(parts) + 1}"
+            f"/Root 1 0 R>>\nstartxref\n{len(content)}\n%%EOF").encode()
+
+
 class AttachmentTests(ReaderTestCase):
     def office(self, **files):
         buffer = BytesIO()
@@ -501,8 +517,7 @@ class AttachmentTests(ReaderTestCase):
 
         picture = QImage(3000, 1000, QImage.Format.Format_ARGB32)
         picture.fill(0)
-        text = read_attachment("a.pdf", pdf(lambda p: p.drawText(500, 500, "Invoice number 12345 for hay")))["text"]
-        self.assertIn("Invoice number 12345", text)
+        self.assertIn("Invoice number 12345", read_attachment("a.pdf", text_pdf("Invoice number 12345 for hay"))["text"])
         scan = read_attachment("scan.pdf", pdf(lambda p: p.drawImage(0, 0, picture)))
         self.assertEqual((scan["pages"], len(scan["pictures"])), (1, 1))
         buffer = QBuffer()
